@@ -4,6 +4,8 @@
 //   - 窓を開いている間だけシリアルポートを開いたままにする。通信は専用のキューで行い、UI を止めない
 //   - 「キーを押して割り当て」（S5）: 待ち受け中だけ全キーボードの HID を読み、押したキーと修飾を &kp の候補にする。
 //     確定は「割り当て」ボタン（S4 と同じ経路）。待ち受け中と、押したキーを離し終えるまでは窓へのキー入力を飲み込む
+//   - 複数のキーの一括変更（S6。PLAN §8.11）: Shift＋クリックで選択に足す・外す。「割り当て」は選んだ全キーへ位置の昇順に送り、
+//     失敗したらそこで止める。一括の割り当ては 1 つの操作（同じ操作の id）として記録し、「元に戻す」1 回で全キーを戻す
 import AppKit
 import LayerViewerCore
 
@@ -20,7 +22,8 @@ final class StudioLink {
                 if client == nil { client = try StudioClient.connect() }
                 return try work(client!)
             }
-            if case .failure(let e) = result, let se = e as? StudioError {
+            // 一括の書き込みで読み直しに失敗したときは、元の誤りで判断する（S6）
+            if case .failure(let f) = result, let se = ((f as? EditorWindowController.PartialWrite)?.underlying ?? f) as? StudioError {
                 switch se {
                 case .timeout, .io, .decode: client = nil
                 default: break
@@ -40,10 +43,10 @@ final class EditorKeyboardView: NSView {
     var km: KeymapData?
     var layers: [Layer] = []
     var layerIndex = 0
-    var selected: Int?
+    var selected = Set<Int>()  // 選んでいるキー（S6 で複数）
     var changed = Set<Int>()   // 未保存の変更があるキー
     var capturing = false      // 「キーを押して割り当て」の待ち受け中（選んだキーを橙で出す）
-    var onSelect: ((Int) -> Void)?
+    var onSelect: ((_ position: Int, _ extend: Bool) -> Void)?
 
     static let unit: CGFloat = 46, margin: CGFloat = 10
 
@@ -71,7 +74,7 @@ final class EditorKeyboardView: NSView {
         let bindings = layers[layerIndex].bindings
         for (pos, k) in km.keys.enumerated() {
             let lab = pos < bindings.count ? Labels.label(bindings[pos], km: km, host: host) : KeyLabel(main: "", kind: .none)
-            let isSel = pos == selected
+            let isSel = selected.contains(pos)
             let selColor = capturing ? Palette.sys : Palette.accent
             let style = KeyStyle(fill: isSel ? selColor.withAlphaComponent(0.35) : Palette.key,
                                  stroke: isSel ? selColor : Palette.edge, strokeWidth: isSel ? 2.5 : 1,
@@ -85,7 +88,7 @@ final class EditorKeyboardView: NSView {
         guard let km else { return }
         let p = convert(event.locationInWindow, from: nil), o = origin
         if let i = KeyGeometry.keyIndex(atX: Double((p.x - o.x) / Self.unit), y: Double((p.y - o.y) / Self.unit), keys: km.keys) {
-            onSelect?(i)
+            onSelect?(i, event.modifierFlags.contains(.shift))  // Shift＋クリックで選択に足す・外す
         }
     }
 }
@@ -106,8 +109,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     private var reverts: [String: String] = [:]  // 「元に戻す」で変えたキー → 戻した記録の id
     private var backupWritten = false
     private var busy = false
+    private var ops: [String: String] = [:]      // キー → そのキーを最後に変えた割り当ての操作の id（S6）
     private var layerIndex = 0
-    private var selected: Int?
+    private var selection = KeySelection()       // 表示中のレイヤーで選んでいるキー（S6）
+    /// 編集欄の値。複数のキーを選んで値が揃わず、まだ動作を選んでいないときは nil（「（複数の値）」）
     private var draft: Binding?
     private var afterLoad: (() -> Void)?
 
@@ -163,7 +168,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     private func buildUI() {
         tabs.segmentStyle = .automatic
         tabs.target = self; tabs.action = #selector(tabChanged)
-        keyboard.onSelect = { [weak self] i in self?.select(i) }
+        keyboard.onSelect = { [weak self] i, extend in self?.select(i, extend: extend) }
 
         behaviorPopup.target = self; behaviorPopup.action = #selector(behaviorChanged)
         paramStack.orientation = .vertical
@@ -188,6 +193,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         actionRow.addArrangedSubview(preview)
 
         keyTitle.font = .boldSystemFont(ofSize: 13)
+        keyTitle.lineBreakMode = .byTruncatingTail
+        keyTitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         status.font = .systemFont(ofSize: 11)
         status.textColor = .secondaryLabelColor
@@ -317,11 +324,12 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         }
         deviceUnsaved = unsaved
         if layerIndex >= km.layers.count { layerIndex = 0 }
-        if let sel = selected, let b = currentBinding(sel) { draft = b } else { selected = nil; draft = nil }
+        selection.clamp(count: currentLayer()?.bindings.count ?? 0)
+        resetDraft()
         if unsaved && changeCount == 0 {
             setStatus("キーボードに、このアプリ以外（ZMK Studio 等）で行った未保存の変更があります。保存または破棄できます", error: true)
         } else {
-            setStatus(selected == nil ? "キーをクリックして選んでください" : "読み込みました")
+            setStatus(selection.isEmpty ? "キーをクリックして選んでください（Shift＋クリックで複数）" : "読み込みました")
         }
         onKeymapChanged?(km, !unsaved && changeCount == 0)
         refresh()
@@ -333,7 +341,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     @objc private func tabChanged() {
         cancelCapture(nil)
         layerIndex = tabs.selectedSegment
-        if let sel = selected { draft = currentBinding(sel) }
+        // 選択は表示中のレイヤーの中だけ。切り替えたら解く（見えないキーを変えないため。§8.11）
+        selection.clear()
+        draft = nil
         refresh()
     }
 
@@ -347,11 +357,20 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         return l.bindings[pos]
     }
 
-    func select(_ pos: Int) {
+    /// クリック（extend = Shift＋クリック）。Shift＋クリックは選択に足す・選択済みなら外す
+    func select(_ pos: Int, extend: Bool = false) {
         cancelCapture(nil)
-        selected = pos
-        draft = currentBinding(pos)
+        selection.click(pos, extend: extend)
+        resetDraft()
         refresh()
+    }
+
+    /// 選んでいるキーのいまの割り当て（位置の昇順）
+    private var selectedBindings: [Binding] { selection.positions.compactMap { currentBinding($0) } }
+
+    /// 編集欄を、選んだキーのいまの値にする（値が揃わなければ nil =「（複数の値）」）
+    private func resetDraft() {
+        draft = KeySelection.common(selectedBindings)
     }
 
     /// 画面全体を状態から作り直す
@@ -368,7 +387,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         keyboard.km = km
         keyboard.layers = layers
         keyboard.layerIndex = layerIndex
-        keyboard.selected = selected
+        keyboard.selected = Set(selection.positions)
         keyboard.capturing = isListening
         if let s = session, let l = currentLayer() {
             keyboard.changed = Set(s.changes.filter { $0.layerId == l.id }.map(\.position))
@@ -406,29 +425,58 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
 
     private func details(for id: Int) -> BehaviorDetails? { details.first { $0.id == id } }
 
+    /// 「（複数の値）」のポップアップの項目の tag（動作の id と重ならない値）
+    private static let mixedTag = Int.min
+
     private func rebuildEditor() {
         paramStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         behaviorPopup.removeAllItems()
-        guard let s = session, let l = currentLayer(), let pos = selected, let cur = currentBinding(pos), let draft else {
-            keyTitle.stringValue = session == nil ? "" : "キーを選んでください"
+        let curs = selectedBindings
+        guard let s = session, let l = currentLayer(), !selection.isEmpty, curs.count == selection.count else {
+            keyTitle.stringValue = session == nil ? "" : "キーを選んでください（Shift＋クリックで複数のキーを選べます）"
             behaviorPopup.isEnabled = false
             assignButton.isEnabled = false
             captureButton.isEnabled = false
+            captureButton.title = "キーを押して割り当て"
             captureNote.stringValue = ""
             preview.stringValue = ""
             return
         }
-        var title = "\(l.name) ／ 位置 \(pos) ／ いま: \(text(cur))"
-        if let saved = s.saved.first(where: { $0.id == l.id }), pos < saved.bindings.count, saved.bindings[pos] != cur {
-            title += "（保存済み: \(text(saved.bindings[pos]))）"
+        let common = KeySelection.common(curs)
+        let saved = s.saved.first(where: { $0.id == l.id })
+        if let pos = selection.single, let cur = common {
+            var title = "\(l.name) ／ 位置 \(pos) ／ いま: \(text(cur))"
+            if let saved, pos < saved.bindings.count, saved.bindings[pos] != cur {
+                title += "（保存済み: \(text(saved.bindings[pos]))）"
+            }
+            keyTitle.stringValue = title
+        } else {
+            var title = "\(l.name) ／ \(selection.count) キーを選択中（\(KeySelection.describe(selection.positions))）／ いま: "
+                + (common.map(text) ?? "（複数の値）")
+            let unsaved = selection.positions.filter { s.isChanged(layerId: l.id, position: $0) }.count
+            if unsaved > 0 { title += "（うち未保存の変更 \(unsaved) キー）" }
+            keyTitle.stringValue = title
         }
-        keyTitle.stringValue = title
 
-        // 動作（ZMK Studio と同じ表示名）
+        // 動作（ZMK Studio と同じ表示名）。値が揃わないときは先頭に「（複数の値）」
         behaviorPopup.isEnabled = !locked
+        if common == nil {
+            behaviorPopup.addItem(withTitle: "（複数の値）")
+            behaviorPopup.lastItem?.tag = Self.mixedTag
+        }
         for d in details {
             behaviorPopup.addItem(withTitle: d.name)
             behaviorPopup.lastItem?.tag = d.id
+        }
+        updateCaptureUI()
+        guard let draft else {
+            behaviorPopup.selectItem(withTag: Self.mixedTag)
+            paramStack.addArrangedSubview(label("選んだキーの割り当てが揃っていません。動作を選ぶか「キーを押して割り当て」で、全キーに同じ値を割り当てます"))
+            preview.stringValue = "→ （まだ選んでいません）"
+            preview.textColor = .secondaryLabelColor
+            assignButton.isEnabled = false
+            overlayListeningPreview()
+            return
         }
         if details(for: draft.behaviorId) == nil {
             behaviorPopup.addItem(withTitle: km?.behaviors[String(draft.behaviorId)] ?? "動作 \(draft.behaviorId)")
@@ -453,22 +501,31 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         let valid = details(for: draft.behaviorId).map { BindingRules.isValid(draft, $0, layerIds: layerIds) } ?? false
         var p = "→ \(text(draft))"
         if km?.behaviors[String(draft.behaviorId)] == "Key Press" { p += "　&kp \(HidKey(param: draft.param1).zmkExpression)" }
+        if selection.count > 1 { p += "　（\(selection.count) キーに）" }
         if !valid { p += "　（この組み合わせはキーボードが受け付けません）" }
         preview.stringValue = p
         preview.textColor = .secondaryLabelColor
-        assignButton.isEnabled = !locked && valid && draft != cur
+        // 選んだキーのどれかがいまの値と違えば割り当てられる（同じ値のキーには送らない）
+        assignButton.isEnabled = !locked && valid && curs.contains { $0 != draft }
+        overlayListeningPreview()
+    }
 
+    private func updateCaptureUI() {
         captureButton.title = isListening ? "取り消し" : "キーを押して割り当て"
         captureButton.isEnabled = !busy && keyPressId != nil
         captureNote.stringValue = "※ レイヤー切り替え（&mo 等）や Bluetooth など、HID を送らない Sofle のキーは押しても反応しません。一覧から選んでください"
         captureNote.textColor = .secondaryLabelColor
-        if case .listening(let c) = captureState {
-            var w = "● 待ち受け中: キーを押してください（修飾は押したまま。Esc 単独で取り消し）"
-            let held = HidMods.all.filter { c.heldMods & $0.bit != 0 }.map(\.name)
-            if !held.isEmpty { w += "　押下中: " + held.joined(separator: "＋") }
-            preview.stringValue = w
-            preview.textColor = .systemOrange
-        }
+    }
+
+    /// 待ち受け中は見込みの欄を待ち受けの文言にする
+    private func overlayListeningPreview() {
+        guard case .listening(let c) = captureState else { return }
+        var w = "● 待ち受け中: キーを押してください（修飾は押したまま。Esc 単独で取り消し）"
+        if selection.count > 1 { w += "　\(selection.count) キーに割り当てます" }
+        let held = HidMods.all.filter { c.heldMods & $0.bit != 0 }.map(\.name)
+        if !held.isEmpty { w += "　押下中: " + held.joined(separator: "＋") }
+        preview.stringValue = w
+        preview.textColor = .systemOrange
     }
 
     private func setParam(_ which: Int, _ v: UInt32) {
@@ -593,8 +650,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     private func which(_ sender: NSView) -> Int { sender.identifier?.rawValue.hasPrefix("p2") == true ? 2 : 1 }
 
     @objc private func behaviorChanged() {
-        guard let id = behaviorPopup.selectedItem?.tag, let pos = selected else { return }
-        if let cur = currentBinding(pos), cur.behaviorId == id {
+        guard let id = behaviorPopup.selectedItem?.tag, !selection.isEmpty else { return }
+        let common = KeySelection.common(selectedBindings)
+        if id == Self.mixedTag {
+            draft = nil  // 「（複数の値）」に戻した
+        } else if let cur = common, cur.behaviorId == id {
             draft = cur  // 元の動作に戻したら引数も元の値
         } else if let d = details(for: id) {
             draft = BindingRules.defaultBinding(d, layerIds: layerIds)
@@ -647,7 +707,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
 
     /// 待ち受けを始める。simulated は画面確認用（IOHIDManager を開かず、feedCapture で擬似の列を流し込む）
     func beginCapture(simulated: Bool = false) {
-        guard !busy, selected != nil, draft != nil, keyPressId != nil, !isListening else { return }
+        guard !busy, !selection.isEmpty, keyPressId != nil, !isListening else { return }
         if !simulated {
             guard InputMonitoring.granted else {
                 setStatus("入力監視の許可が無いため、キーの待ち受けに入れません（⌨ →「入力監視の設定を開く」で Layer Viewer を許可）", error: true)
@@ -709,7 +769,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
                 guard let id = keyPressId else { break }
                 let b = Binding(behaviorId: id, param1: k.param)
                 draft = b
-                setStatus("押されたキー: \(k.comboDescription) → &kp \(k.zmkExpression)（入力される文字: \(text(b))）。「割り当て」で確定します（まだキーボードには送っていません）")
+                let to = selection.count > 1 ? "選んだ \(selection.count) キーに割り当てます。" : ""
+                setStatus("押されたキー: \(k.comboDescription) → &kp \(k.zmkExpression)（入力される文字: \(text(b))）。\(to)「割り当て」で確定します（まだキーボードには送っていません）")
             }
             refresh()
             // 押したキーを離し終えてから飲み込みをやめる（キーの NSEvent が HID より遅れて届いても、窓で動かないように）
@@ -751,12 +812,23 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     // MARK: 割り当て・保存・破棄・元に戻す
 
     @objc func assign() {
-        guard let pos = selected, let l = currentLayer(), let b = draft else { return }
-        write(layerId: l.id, position: pos, binding: b, revertOf: nil)
+        guard let l = currentLayer(), let b = draft, !selection.isEmpty else { return }
+        // 選んだ全キーへ、位置の昇順に同じ割り当てを送る（すでに同じ値のキーには送らない）。1 つの操作として記録する
+        let plan = BulkAssign.plan(layerId: l.id, positions: selection.positions, binding: b) { self.currentBinding($0) }
+        write(plan.send, op: UUID().uuidString, revert: false, unchanged: plan.unchanged)
     }
 
-    private func write(layerId: Int, position: Int, binding: Binding, revertOf: String?) {
-        guard !busy, !isListening, var km else { return }
+    /// 書き込みの途中で読み直しにも失敗した（送れた分は outcome にある）。StudioLink に接続をつなぎ直させるため、元の誤りを持つ
+    struct PartialWrite: Error, LocalizedError {
+        let outcome: BulkOutcome
+        let underlying: Error
+        var errorDescription: String? { underlying.localizedDescription }
+    }
+
+    /// targets を渡した順に送り、失敗したら止める。送り終えたらキーボードから読み直す。
+    /// op はこの操作の id（保存時に edits.jsonl の各行へ書き、「元に戻す」でまとめて戻すため）
+    private func write(_ targets: [BulkTarget], op: String, revert: Bool, unchanged: [Int] = []) {
+        guard !busy, !isListening, !targets.isEmpty, var km else { return }
         if !backupWritten {
             // 最初の割り当ての前に、キーマップ全体を控える（保存済みの割り当てで）
             km.layers = session?.saved ?? km.layers
@@ -771,34 +843,51 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         }
         busy = true
         refresh()
-        setStatus("割り当てています…")
-        link.run({ c -> ([Layer], Bool) in
-            try c.setLayerBinding(layerId: layerId, position: position, binding: binding)
-            return (try c.readLayers(), try c.hasUnsavedChanges())
+        setStatus(targets.count > 1 ? "\(targets.count) キーに割り当てています…" : "割り当てています…")
+        link.run({ c -> (BulkOutcome, [Layer], Bool) in
+            let out = BulkAssign.run(targets) { t in try c.setLayerBinding(layerId: t.layerId, position: t.position, binding: t.binding) }
+            do {
+                return (out, try c.readLayers(), try c.hasUnsavedChanges())
+            } catch {
+                throw PartialWrite(outcome: out, underlying: error)
+            }
         }) { [weak self] r in
             guard let self else { return }
             self.busy = false
             switch r {
-            case .success(let (layers, unsaved)):
-                self.session?.update(current: layers)
-                self.deviceUnsaved = unsaved
-                let key = EditJournal.key(layerId: layerId, position: position)
-                self.reverts[key] = revertOf
-                self.km?.layers = layers
-                if let pos = self.selected { self.draft = self.currentBinding(pos) }
-                if self.session?.binding(layerId: layerId, position: position) == binding {
-                    self.setStatus(revertOf == nil
-                        ? "割り当てました（キーボードの RAM のみ。「保存」までフラッシュには書かれず、キーボードを再起動すると元に戻ります）"
-                        : "記録から前の値に戻しました（キーボードの RAM のみ。「保存」で確定します）")
-                } else {
-                    self.setStatus("キーボードから読み直した値が、送った値と違います。表示はキーボードの値です", error: true)
-                }
-                if let km = self.km { self.onKeymapChanged?(km, false) }
+            case .success(let (out, layers, unsaved)):
+                self.finishWrite(out, op: op, revert: revert, unchanged: unchanged, layers: layers, unsaved: unsaved)
+            case .failure(let e as PartialWrite):
+                self.finishWrite(e.outcome, op: op, revert: revert, unchanged: unchanged, layers: nil, unsaved: true)
+                self.setStatus(BulkAssign.report(e.outcome, revert: revert, unchanged: unchanged)
+                               + "。キーボードから読み直せません: \(e.underlying.localizedDescription)（「読み直す」を押してください）", error: true)
             case .failure(let e):
-                self.setStatus("割り当てられません: \(e.localizedDescription)", error: true)
+                self.setStatus((revert ? "戻せません: " : "割り当てられません: ") + e.localizedDescription, error: true)
             }
             self.refresh()
         }
+    }
+
+    /// 書き込みの結果を画面と記録の対応（reverts・ops）に反映する。layers はキーボードから読み直した値（読めなければ nil）
+    func finishWrite(_ out: BulkOutcome, op: String, revert: Bool, unchanged: [Int], layers: [Layer]?, unsaved: Bool) {
+        for t in out.succeeded {
+            let key = EditJournal.key(layerId: t.layerId, position: t.position)
+            reverts[key] = t.revertOf
+            ops[key] = op
+        }
+        guard let layers else {
+            if !out.succeeded.isEmpty { deviceUnsaved = unsaved }
+            return
+        }
+        session?.update(current: layers)
+        deviceUnsaved = unsaved
+        km?.layers = layers
+        resetDraft()
+        let mismatched = out.succeeded.filter { session?.binding(layerId: $0.layerId, position: $0.position) != $0.binding }.map(\.position)
+        setStatus(BulkAssign.report(out, revert: revert, unchanged: unchanged, mismatched: mismatched),
+                  error: !out.completed || !mismatched.isEmpty)
+        if !out.succeeded.isEmpty, let km = self.km { onKeymapChanged?(km, false) }
+        refresh()
     }
 
     @objc private func saveClicked() { save(then: nil) }
@@ -816,9 +905,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         guard !busy, let s = session else { then?(false); return }
         let changes = s.changes
         // 保存の直前に、前後の割り当てを記録する（失敗したら保存しない）
-        let reverts = self.reverts.filter { k, _ in changes.contains { EditJournal.key(layerId: $0.layerId, position: $0.position) == k } }
+        let keys = Set(changes.map { EditJournal.key(layerId: $0.layerId, position: $0.position) })
+        let reverts = self.reverts.filter { keys.contains($0.key) }
+        let ops = self.ops.filter { keys.contains($0.key) }
         do {
-            try EditJournal.append(EditJournal.records(changes, date: Date(), reverts: reverts))
+            try EditJournal.append(EditJournal.records(changes, date: Date(), reverts: reverts, ops: ops))
         } catch {
             setStatus("記録（edits.jsonl）を書けないため保存しませんでした: \(error.localizedDescription)", error: true)
             then?(false)
@@ -838,6 +929,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
                 self.session?.markSaved()
                 self.deviceUnsaved = unsaved
                 self.reverts = [:]
+                self.ops = [:]
                 if var km = self.km, let cur = self.session?.current {
                     km.layers = cur
                     km.savedAt = Date()
@@ -871,8 +963,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
                 self.session?.reset(layers)
                 self.deviceUnsaved = unsaved
                 self.reverts = [:]
+                self.ops = [:]
                 self.km?.layers = layers
-                if let pos = self.selected { self.draft = self.currentBinding(pos) }
+                self.resetDraft()
                 if let km = self.km { self.onKeymapChanged?(km, !unsaved) }
                 self.setStatus(unsaved ? "破棄しましたが、キーボードはまだ未保存の変更ありと答えています" : "破棄しました（最後に保存した状態に戻しました）",
                                error: unsaved)
@@ -886,26 +979,34 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// 最後に保存した変更（まだ戻していないもの）を、記録の「前」の値に戻す（RAM だけ。保存で確定）
+    /// 最後に保存した変更（まだ戻していないもの）を、記録の「前」の値に戻す（RAM だけ。保存で確定）。
+    /// 一括の割り当て（同じ操作の id の行）は、全キーをまとめて戻す（S6）
     @objc func undoLastSaved() {
         guard !busy, let s = session else { return }
         guard !hasUnsaved else {
             setStatus("未保存の変更を保存または破棄してから「元に戻す」を使ってください", error: true)
             return
         }
-        guard let r = EditJournal.undoCandidate(EditJournal.load()) else {
+        let group = EditJournal.undoGroup(EditJournal.load())
+        guard let first = group.first else {
             setStatus("元に戻せる記録がありません（edits.jsonl）", error: true)
             return
         }
-        guard s.binding(layerId: r.layerId, position: r.position) == r.after else {
-            setStatus("\(r.layerName) の位置 \(r.position) は、記録（\(r.time)）の後に変わっているため戻しません", error: true)
+        // 1 キーでも記録の後に変わっていれば、どのキーも戻さない（一括の操作を半端に戻さないため）
+        let blockers = EditJournal.undoBlockers(group) { s.binding(layerId: $0, position: $1) }
+        guard blockers.isEmpty else {
+            let b = blockers[0]
+            setStatus(group.count > 1
+                ? "\(b.layerName) の \(KeySelection.describe(blockers.map(\.position))) は、記録（\(b.time)）の後に変わっているため、この操作の \(group.count) キーはどれも戻しません"
+                : "\(b.layerName) の位置 \(b.position) は、記録（\(b.time)）の後に変わっているため戻しません", error: true)
             return
         }
-        if let i = s.current.firstIndex(where: { $0.id == r.layerId }) { layerIndex = i }
-        selected = r.position
-        draft = r.before
+        if let i = s.current.firstIndex(where: { $0.id == first.layerId }) { layerIndex = i }
+        selection = KeySelection(group.filter { $0.layerId == first.layerId }.map(\.position))
+        resetDraft()
         refresh()
-        write(layerId: r.layerId, position: r.position, binding: r.before, revertOf: r.id)
+        write(group.map { BulkTarget(layerId: $0.layerId, position: $0.position, binding: $0.before, revertOf: $0.id) },
+              op: UUID().uuidString, revert: true)
     }
 
     // MARK: 閉じる・終了する
@@ -948,30 +1049,57 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         link.close()
         session = nil
         km = nil
-        selected = nil
+        selection.clear()
         draft = nil
         deviceUnsaved = false
         reverts = [:]
+        ops = [:]
         backupWritten = false
         onStateChanged?()
     }
 
     // MARK: 画面の確認用（LAYERVIEWER_SNAPSHOT。シリアルにはつながない）
 
-    func snapshot(km: KeymapData, layer: Int, select pos: Int, draft: Binding?, to url: URL) {
+    /// positions の先頭をクリックし、残りを Shift＋クリックした状態（S6）で書き出す。選択の見出しと見込みを返す
+    @discardableResult
+    func snapshot(km: KeymapData, layer: Int, select positions: [Int], draft: Binding?, to url: URL) -> String {
         apply(km: km, unsaved: false)
         layerIndex = layer
-        self.select(pos)
+        selection.clear()
+        for (i, p) in positions.enumerated() { self.select(p, extend: i > 0) }
         if let draft { self.draft = draft; rebuildEditor() }
         writePNG(to: url)
+        return "\(url.deletingPathExtension().lastPathComponent): 見出し=「\(keyTitle.stringValue)」 動作=「\(behaviorPopup.titleOfSelectedItem ?? "")」 見込み=「\(preview.stringValue)」 割り当て可=\(assignButton.isEnabled)"
+    }
+
+    /// 一括の割り当ての結果の表示（S6）: シリアルにはつながず、送信の結果（outcome）と読み直した値を与えて書き出す
+    func snapshotWriteResult(km: KeymapData, layer: Int, select positions: [Int], binding: Binding, failAt: Int?, to url: URL) -> String {
+        apply(km: km, unsaved: false)
+        layerIndex = layer
+        selection.clear()
+        for (i, p) in positions.enumerated() { self.select(p, extend: i > 0) }
+        guard let l = currentLayer() else { return "" }
+        let plan = BulkAssign.plan(layerId: l.id, positions: selection.positions, binding: binding) { self.currentBinding($0) }
+        let out = BulkAssign.run(plan.send) { t in if t.position == failAt { throw StudioError.rpc("引数が正しくありません（擬似）") } }
+        var layers = km.layers
+        if let li = layers.firstIndex(where: { $0.id == l.id }) {
+            for t in out.succeeded { layers[li].bindings[t.position] = t.binding }
+        }
+        finishWrite(out, op: UUID().uuidString, revert: false, unchanged: plan.unchanged, layers: layers, unsaved: !out.succeeded.isEmpty)
+        writePNG(to: url)
+        let r = "\(url.deletingPathExtension().lastPathComponent): 見出し=「\(keyTitle.stringValue)」 状態=「\(status.stringValue)」 未保存=\(changeCount) キー 操作の id=\(Set(ops.values).count) 個"
+        // 次の書き出しのために、擬似の変更を消す
+        session?.reset(km.layers); self.km?.layers = km.layers; ops = [:]; reverts = [:]
+        return r
     }
 
     /// 「キーを押して割り当て」の確認: 待ち受けに擬似の HID の列（KeyCapture.parseFeed の書き方）を流し込み、
     /// steps の各段階の後で編集欄を書き出す。最後の候補（編集欄の見込みと状態の文言）を返す
-    func snapshotCapture(km: KeymapData, layer: Int, select pos: Int, steps: [(name: String, feed: String)], dir: URL) -> String {
+    func snapshotCapture(km: KeymapData, layer: Int, select positions: [Int], steps: [(name: String, feed: String)], dir: URL) -> String {
         apply(km: km, unsaved: false)
         layerIndex = layer
-        self.select(pos)
+        selection.clear()
+        for (i, p) in positions.enumerated() { self.select(p, extend: i > 0) }
         beginCapture(simulated: true)
         for (name, feed) in steps {
             for e in KeyCapture.parseFeed(feed) ?? [] { feedCapture(page: e.page, usage: e.usage, down: e.down) }

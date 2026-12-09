@@ -570,9 +570,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ("editor-bluetooth", 2, 7, Binding(behaviorId: id("Bluetooth"), param1: 3, param2: 2)),
         ]
         for (name, layer, pos, draft) in shots {
-            e.snapshot(km: km, layer: min(layer, km.layers.count - 1), select: pos, draft: draft,
+            e.snapshot(km: km, layer: min(layer, km.layers.count - 1), select: [pos], draft: draft,
                        to: dir.appendingPathComponent("\(name).png"))
         }
+        // 複数のキーの選択（S6）: 先頭をクリック、残りを Shift＋クリックした状態。
+        // LAYERVIEWER_SNAPSHOT_SELECT="<レイヤーの index>:<位置>,<位置>,…"（例 "4:1,2"）で任意の選択も書き出す
+        let m4 = km.layers.firstIndex { $0.name == "M4" } ?? min(4, km.layers.count - 1)
+        var multi: [(String, Int, [Int], Binding?)] = [
+            ("multi-1-same", m4, [1, 2], nil),
+            ("multi-2-mixed", 0, [1, 2, 3], nil),
+            ("multi-3-draft", 0, [1, 2, 3], Binding(behaviorId: id("Key Press"), param1: HidKey(page: 7, id: 0x73).param)),
+            ("multi-4-toggle-off", 0, [1, 2, 3, 2], nil),
+        ]
+        if let sel = env["LAYERVIEWER_SNAPSHOT_SELECT"] {
+            let parts = sel.split(separator: ":")
+            guard parts.count == 2, let li = Int(parts[0]), li < km.layers.count else {
+                FileHandle.standardError.write(Data("LAYERVIEWER_SNAPSHOT_SELECT を読めません: \(sel)（例 \"4:1,2\"）\n".utf8))
+                exit(1)
+            }
+            multi.append(("multi-custom", li, parts[1].split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }, nil))
+        }
+        for (name, layer, positions, draft) in multi {
+            print(e.snapshot(km: km, layer: layer, select: positions, draft: draft, to: dir.appendingPathComponent("\(name).png")))
+        }
+        // 一括の割り当ての結果（シリアルにはつながない）: 全部成功と、途中（位置 2）で止まった場合
+        let f24 = Binding(behaviorId: id("Key Press"), param1: HidKey(page: 7, id: 0x73).param)
+        print(e.snapshotWriteResult(km: km, layer: m4, select: [5, 1, 2], binding: f24, failAt: nil,
+                                    to: dir.appendingPathComponent("multi-5-assigned.png")))
+        print(e.snapshotWriteResult(km: km, layer: m4, select: [1, 2, 5], binding: f24, failAt: 2,
+                                    to: dir.appendingPathComponent("multi-6-stopped.png")))
         // キーを押して割り当て（S5）: 待ち受けに擬似の HID の列を流し込む（IOHIDManager は開かない）。
         // LAYERVIEWER_SNAPSHOT_CAPTURE_FEED="7:E5+ 7:1F+" のように渡すと、その列でも書き出す
         var captures: [[(name: String, feed: String)]] = [
@@ -589,8 +615,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             captures.append([("capture-custom", f)])
         }
         for steps in captures {
-            print(e.snapshotCapture(km: km, layer: 0, select: 1, steps: steps, dir: dir))
+            print(e.snapshotCapture(km: km, layer: 0, select: [1], steps: steps, dir: dir))
         }
+        // キーを押して割り当て（S5）を複数のキー（S6）で
+        print(e.snapshotCapture(km: km, layer: 0, select: [1, 2, 3],
+                                steps: [("capture-multi-1-waiting", ""), ("capture-multi-2-rs-n2", "7:E5+ 7:1F+ 7:1F- 7:E5-")], dir: dir))
         if env["LAYERVIEWER_SNAPSHOT_CAPTURE_OPEN"] == "1" {
             // 全キーボードの観測を開けるか（入力は読まずにすぐ閉じる）
             let m = KeyCaptureMonitor()
