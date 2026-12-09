@@ -2,6 +2,8 @@
 //   - 割り当てはキーボードの RAM だけ（set_layer_binding）。「保存」で save_changes、「破棄」で discard_changes
 //   - 保存の直前に前後の値を edits.jsonl に追記し、「元に戻す」で前の値に戻せる。最初の割り当ての前にキーマップ全体を控える
 //   - 窓を開いている間だけシリアルポートを開いたままにする。通信は専用のキューで行い、UI を止めない
+//   - 「キーを押して割り当て」（S5）: 待ち受け中だけ全キーボードの HID を読み、押したキーと修飾を &kp の候補にする。
+//     確定は「割り当て」ボタン（S4 と同じ経路）。待ち受け中と、押したキーを離し終えるまでは窓へのキー入力を飲み込む
 import AppKit
 import LayerViewerCore
 
@@ -40,6 +42,7 @@ final class EditorKeyboardView: NSView {
     var layerIndex = 0
     var selected: Int?
     var changed = Set<Int>()   // 未保存の変更があるキー
+    var capturing = false      // 「キーを押して割り当て」の待ち受け中（選んだキーを橙で出す）
     var onSelect: ((Int) -> Void)?
 
     static let unit: CGFloat = 46, margin: CGFloat = 10
@@ -69,8 +72,9 @@ final class EditorKeyboardView: NSView {
         for (pos, k) in km.keys.enumerated() {
             let lab = pos < bindings.count ? Labels.label(bindings[pos], km: km, host: host) : KeyLabel(main: "", kind: .none)
             let isSel = pos == selected
-            let style = KeyStyle(fill: isSel ? Palette.accent.withAlphaComponent(0.35) : Palette.key,
-                                 stroke: isSel ? Palette.accent : Palette.edge, strokeWidth: isSel ? 2.5 : 1,
+            let selColor = capturing ? Palette.sys : Palette.accent
+            let style = KeyStyle(fill: isSel ? selColor.withAlphaComponent(0.35) : Palette.key,
+                                 stroke: isSel ? selColor : Palette.edge, strokeWidth: isSel ? 2.5 : 1,
                                  text: KeyPainter.color(for: lab.kind), sub: Palette.muted, hold: Palette.layer,
                                  mark: changed.contains(pos) ? Palette.sys : nil)
             KeyPainter.draw(k, label: lab, unit: Self.unit, ox: o.x, oy: o.y, style: style, showShift: Settings.showShift)
@@ -107,6 +111,18 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     private var draft: Binding?
     private var afterLoad: (() -> Void)?
 
+    // キーを押して割り当て（S5）
+    private enum CaptureState { case idle, listening(KeyCapture), draining }
+    private var captureState = CaptureState.idle
+    private var captureMonitor: KeyCaptureMonitor?
+    private var keySwallower: Any?            // 窓へのキー入力を飲み込む（NSEvent のローカルモニター）
+    private var hidHeld = Set<UInt64>()       // 待ち受けを始めてから押されて、まだ離されていないキー（page << 32 | usage）
+    private var drainDeadline: DispatchWorkItem?
+    private var draftBeforeCapture: Binding?
+    private var isListening: Bool { if case .listening = captureState { return true } else { return false } }
+    /// 通信中または待ち受け中は、編集欄の操作を受け付けない
+    private var locked: Bool { busy || isListening }
+
     // 画面の部品
     private let tabs = NSSegmentedControl()
     private let keyboard = EditorKeyboardView()
@@ -115,6 +131,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     private let paramStack = NSStackView()
     /// 割り当ての操作を並べる行。S5 で「キーを押して割り当て」をここに足す
     let actionRow = NSStackView()
+    private let captureButton = NSButton(title: "キーを押して割り当て", target: nil, action: nil)
+    private let captureNote = NSTextField(labelWithString: "")
     private let assignButton = NSButton(title: "割り当て", target: nil, action: nil)
     private let preview = NSTextField(labelWithString: "")
     private let status = NSTextField(wrappingLabelWithString: "")
@@ -157,8 +175,15 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         assignButton.bezelStyle = .rounded
         preview.textColor = .secondaryLabelColor
         preview.lineBreakMode = .byTruncatingTail
+        captureButton.target = self; captureButton.action = #selector(captureClicked)
+        captureButton.bezelStyle = .rounded
+        captureButton.toolTip = "次に押したキーと修飾の組み合わせを、Key Press（&kp）の候補にする。確定は「割り当て」"
+        captureNote.font = .systemFont(ofSize: 11)
+        captureNote.textColor = .secondaryLabelColor
+        captureNote.lineBreakMode = .byTruncatingTail
         actionRow.orientation = .horizontal
         actionRow.spacing = 10
+        actionRow.addArrangedSubview(captureButton)
         actionRow.addArrangedSubview(assignButton)
         actionRow.addArrangedSubview(preview)
 
@@ -188,7 +213,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         editBox.orientation = .vertical
         editBox.alignment = .leading
         editBox.spacing = 8
-        editBox.setViews([keyTitle, behaviorRow, paramStack, actionRow], in: .top)
+        editBox.setViews([keyTitle, behaviorRow, paramStack, actionRow, captureNote], in: .top)
 
         let root = NSStackView(views: [tabs, keyboard, editBox, bottom])
         root.orientation = .vertical
@@ -207,7 +232,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
             root.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             bottom.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32),
             editBox.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32),
-            editBox.heightAnchor.constraint(equalToConstant: 230),
+            editBox.heightAnchor.constraint(equalToConstant: 252),
         ])
         window?.contentView = content
         refresh()
@@ -260,6 +285,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func load() {
+        cancelCapture(nil)
         busy = true
         setStatus("キーボードから読み込んでいます…")
         link.run({ c -> (KeymapData, Bool) in (try c.readKeymap(), try c.hasUnsavedChanges()) }) { [weak self] r in
@@ -305,6 +331,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     // MARK: 選択と編集欄
 
     @objc private func tabChanged() {
+        cancelCapture(nil)
         layerIndex = tabs.selectedSegment
         if let sel = selected { draft = currentBinding(sel) }
         refresh()
@@ -321,6 +348,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func select(_ pos: Int) {
+        cancelCapture(nil)
         selected = pos
         draft = currentBinding(pos)
         refresh()
@@ -341,6 +369,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         keyboard.layers = layers
         keyboard.layerIndex = layerIndex
         keyboard.selected = selected
+        keyboard.capturing = isListening
         if let s = session, let l = currentLayer() {
             keyboard.changed = Set(s.changes.filter { $0.layerId == l.id }.map(\.position))
         } else {
@@ -384,6 +413,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
             keyTitle.stringValue = session == nil ? "" : "キーを選んでください"
             behaviorPopup.isEnabled = false
             assignButton.isEnabled = false
+            captureButton.isEnabled = false
+            captureNote.stringValue = ""
             preview.stringValue = ""
             return
         }
@@ -394,7 +425,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         keyTitle.stringValue = title
 
         // 動作（ZMK Studio と同じ表示名）
-        behaviorPopup.isEnabled = !busy
+        behaviorPopup.isEnabled = !locked
         for d in details {
             behaviorPopup.addItem(withTitle: d.name)
             behaviorPopup.lastItem?.tag = d.id
@@ -424,7 +455,20 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         if km?.behaviors[String(draft.behaviorId)] == "Key Press" { p += "　&kp \(HidKey(param: draft.param1).zmkExpression)" }
         if !valid { p += "　（この組み合わせはキーボードが受け付けません）" }
         preview.stringValue = p
-        assignButton.isEnabled = !busy && valid && draft != cur
+        preview.textColor = .secondaryLabelColor
+        assignButton.isEnabled = !locked && valid && draft != cur
+
+        captureButton.title = isListening ? "取り消し" : "キーを押して割り当て"
+        captureButton.isEnabled = !busy && keyPressId != nil
+        captureNote.stringValue = "※ レイヤー切り替え（&mo 等）や Bluetooth など、HID を送らない Sofle のキーは押しても反応しません。一覧から選んでください"
+        captureNote.textColor = .secondaryLabelColor
+        if case .listening(let c) = captureState {
+            var w = "● 待ち受け中: キーを押してください（修飾は押したまま。Esc 単独で取り消し）"
+            let held = HidMods.all.filter { c.heldMods & $0.bit != 0 }.map(\.name)
+            if !held.isEmpty { w += "　押下中: " + held.joined(separator: "＋") }
+            preview.stringValue = w
+            preview.textColor = .systemOrange
+        }
     }
 
     private func setParam(_ which: Int, _ v: UInt32) {
@@ -478,11 +522,13 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
             field.widthAnchor.constraint(equalToConstant: 60).isActive = true
             field.identifier = NSUserInterfaceItemIdentifier("p\(which)")
             field.target = self; field.action = #selector(rangeEdited(_:))
+            field.isEnabled = !locked
             let stepper = NSStepper()
             stepper.minValue = Double(lo); stepper.maxValue = Double(hi); stepper.increment = 1
             stepper.integerValue = Int(Int32(bitPattern: v))
             stepper.identifier = NSUserInterfaceItemIdentifier("p\(which)")
             stepper.target = self; stepper.action = #selector(stepped(_:))
+            stepper.isEnabled = !locked
             return row([caption, field, stepper, label("（\(lo)〜\(hi)）")])
         }
     }
@@ -492,7 +538,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         let p = NSPopUpButton()
         p.identifier = NSUserInterfaceItemIdentifier("p\(which)-\(kind)")
         p.target = self; p.action = #selector(popupChanged(_:))
-        p.isEnabled = !busy
+        p.isEnabled = !locked
         return p
     }
 
@@ -526,7 +572,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
                 b.tag = Int(m.bit)
                 b.identifier = NSUserInterfaceItemIdentifier("p\(which)")
                 b.state = key.mods & m.bit != 0 ? .on : .off
-                b.isEnabled = !busy
+                b.isEnabled = !locked
                 views.append(b)
             }
             rows.append(row(views))
@@ -587,6 +633,121 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func stepped(_ s: NSStepper) { setParam(which(s), UInt32(bitPattern: Int32(s.integerValue))) }
 
+    // MARK: キーを押して割り当て（S5）
+
+    /// Key Press（&kp）の動作の id
+    private var keyPressId: Int? {
+        details.first { $0.name == "Key Press" }?.id
+            ?? km?.behaviors.first { $0.value == "Key Press" }.flatMap { Int($0.key) }
+    }
+
+    @objc private func captureClicked() {
+        if isListening { cancelCapture("キーの待ち受けを取り消しました") } else { beginCapture() }
+    }
+
+    /// 待ち受けを始める。simulated は画面確認用（IOHIDManager を開かず、feedCapture で擬似の列を流し込む）
+    func beginCapture(simulated: Bool = false) {
+        guard !busy, selected != nil, draft != nil, keyPressId != nil, !isListening else { return }
+        if !simulated {
+            guard InputMonitoring.granted else {
+                setStatus("入力監視の許可が無いため、キーの待ち受けに入れません（⌨ →「入力監視の設定を開く」で Layer Viewer を許可）", error: true)
+                return
+            }
+            if captureMonitor == nil {
+                let m = KeyCaptureMonitor()
+                m.onKey = { [weak self] page, usage, down in self?.feedCapture(page: page, usage: usage, down: down) }
+                guard m.start() else {
+                    setStatus("キーボードの入力を読めないため、待ち受けに入れません（入力監視の許可を確かめてください）", error: true)
+                    return
+                }
+                captureMonitor = m
+            }
+            if keySwallower == nil {
+                // 待ち受け中（と押したキーを離し終えるまで）は、窓へのキー入力を飲み込む。nil を返すのでビープも鳴らず、
+                // 「割り当て」の Return などのキーボードショートカットも動かない
+                keySwallower = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] e in
+                    guard let self, case .idle = self.captureState else { return nil }
+                    return e
+                }
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            window?.makeKeyAndOrderFront(nil)
+        }
+        drainDeadline?.cancel()
+        draftBeforeCapture = draft
+        captureState = .listening(KeyCapture())
+        setStatus("キーボードのキーを押してください。押したキーは他のアプリには入力されません（まだキーボードには送りません）")
+        refresh()
+    }
+
+    /// HID の押下・解放を1つ受け取る（IOHIDManager のコールバック、または画面確認用の擬似の列）
+    func feedCapture(page: UInt32, usage: UInt32, down: Bool) {
+        if KeyCapture.accepts(page: page, usage: usage) {
+            let k = UInt64(page) << 32 | UInt64(usage)
+            if down { hidHeld.insert(k) } else { hidHeld.remove(k) }
+        }
+        switch captureState {
+        case .idle:
+            return
+        case .draining:
+            if hidHeld.isEmpty { scheduleFinish(after: 0.2) }
+            return
+        case .listening(var c):
+            let before = c.heldMods
+            let outcome = c.feed(page: page, usage: usage, down: down)
+            guard let outcome else {
+                captureState = .listening(c)
+                if c.heldMods != before { rebuildEditor() }  // 押下中の修飾の表示
+                return
+            }
+            captureState = .draining
+            switch outcome {
+            case .cancel:
+                draft = draftBeforeCapture
+                setStatus("キーの待ち受けを取り消しました（Esc）。Esc を割り当てるには、一覧の「移動・編集」から ESC を選んでください")
+            case .key(let k):
+                guard let id = keyPressId else { break }
+                let b = Binding(behaviorId: id, param1: k.param)
+                draft = b
+                setStatus("押されたキー: \(k.comboDescription) → &kp \(k.zmkExpression)（入力される文字: \(text(b))）。「割り当て」で確定します（まだキーボードには送っていません）")
+            }
+            refresh()
+            // 押したキーを離し終えてから飲み込みをやめる（キーの NSEvent が HID より遅れて届いても、窓で動かないように）
+            if hidHeld.isEmpty { scheduleFinish(after: 0.2) }
+            drainDeadline?.cancel()
+            let w = DispatchWorkItem { [weak self] in self?.finishCapture() }
+            drainDeadline = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: w)
+        }
+    }
+
+    private func scheduleFinish(after s: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + s) { [weak self] in
+            guard let self, case .draining = self.captureState, self.hidHeld.isEmpty else { return }
+            self.finishCapture()
+        }
+    }
+
+    /// 全キーボードの観測を閉じ、キー入力の飲み込みをやめる（常駐中は開かない）
+    private func finishCapture() {
+        if isListening { return }
+        drainDeadline?.cancel(); drainDeadline = nil
+        captureMonitor?.stop(); captureMonitor = nil
+        if let s = keySwallower { NSEvent.removeMonitor(s); keySwallower = nil }
+        hidHeld = []
+        captureState = .idle
+    }
+
+    /// 待ち受けを取り消す（編集欄は待ち受けの前の値に戻す）。message が nil なら状態の文言は変えない
+    private func cancelCapture(_ message: String?, error: Bool = false) {
+        guard isListening else { return }
+        captureState = .draining
+        draft = draftBeforeCapture
+        finishCapture()
+        if let message { setStatus(message, error: error) }
+        refresh()
+    }
+
     // MARK: 割り当て・保存・破棄・元に戻す
 
     @objc func assign() {
@@ -595,7 +756,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func write(layerId: Int, position: Int, binding: Binding, revertOf: String?) {
-        guard !busy, var km else { return }
+        guard !busy, !isListening, var km else { return }
         if !backupWritten {
             // 最初の割り当ての前に、キーマップ全体を控える（保存済みの割り当てで）
             km.layers = session?.saved ?? km.layers
@@ -776,7 +937,14 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         return false
     }
 
+    func windowDidResignKey(_ notification: Notification) {
+        // 押したキーが他のアプリに入力されないよう、窓がキーでなくなったら待ち受けをやめる
+        if isListening { cancelCapture("窓が前面でなくなったため、キーの待ち受けを取り消しました", error: true) }
+        else { finishCapture() }
+    }
+
     func windowWillClose(_ notification: Notification) {
+        cancelCapture(nil)
         link.close()
         session = nil
         km = nil
@@ -796,6 +964,23 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         self.select(pos)
         if let draft { self.draft = draft; rebuildEditor() }
         writePNG(to: url)
+    }
+
+    /// 「キーを押して割り当て」の確認: 待ち受けに擬似の HID の列（KeyCapture.parseFeed の書き方）を流し込み、
+    /// steps の各段階の後で編集欄を書き出す。最後の候補（編集欄の見込みと状態の文言）を返す
+    func snapshotCapture(km: KeymapData, layer: Int, select pos: Int, steps: [(name: String, feed: String)], dir: URL) -> String {
+        apply(km: km, unsaved: false)
+        layerIndex = layer
+        self.select(pos)
+        beginCapture(simulated: true)
+        for (name, feed) in steps {
+            for e in KeyCapture.parseFeed(feed) ?? [] { feedCapture(page: e.page, usage: e.usage, down: e.down) }
+            writePNG(to: dir.appendingPathComponent("\(name).png"))
+        }
+        let result = "\(steps.last?.name ?? ""): 待ち受け中=\(isListening) 見込み=「\(preview.stringValue)」 状態=「\(status.stringValue)」"
+        cancelCapture(nil)
+        finishCapture()
+        return result
     }
 
     /// キーボードから読み込んで（読み出しだけ。窓は出さない）から書き出す。読み込みの結果を返す

@@ -138,6 +138,7 @@ ZMK main（2026-10 時点）も同じ作りで、上流では直っていない�
 | UF2 を `cp` すると `could not copy extended attributes ... Device not configured` | 書き込み完了後の再起動によるもので問題ない。`NICENANO` が消えていれば成功 |
 | ファームウェアを書き込んだつもりで旧版のままだった（10-15〜12-01） | 書き込み後に Raw HID の [1]（版）を読んで確かめる |
 | ZMK の `SYS_INIT` に `zephyr/init.h` が要る | インクルード漏れは分かりにくいエラーになる |
+| 全キーボードを IOHIDManager で開くと、Karabiner-Elements が専有している内蔵キーボードのせいで `IOHIDManagerOpen` が `kIOReturnExclusiveAccess`（0xe00002c5）を返す。他の機器は開けている（S5） | `kIOReturnExclusiveAccess` は成功として続ける（`KeyCaptureMonitor`）。専有された機器の入力は Karabiner の仮想キーボードから届く |
 | 計測用の診断出力 | `LAYERVIEWER_DEBUG=1` で起動すると Raw HID の接続・要求・受信を標準エラー出力に出す |
 
 ---

@@ -573,6 +573,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             e.snapshot(km: km, layer: min(layer, km.layers.count - 1), select: pos, draft: draft,
                        to: dir.appendingPathComponent("\(name).png"))
         }
+        // キーを押して割り当て（S5）: 待ち受けに擬似の HID の列を流し込む（IOHIDManager は開かない）。
+        // LAYERVIEWER_SNAPSHOT_CAPTURE_FEED="7:E5+ 7:1F+" のように渡すと、その列でも書き出す
+        var captures: [[(name: String, feed: String)]] = [
+            [("capture-1-waiting", ""), ("capture-2-held-rshift", "7:E5+"), ("capture-3-rs-n2", "7:1F+ 7:1F- 7:E5-")],
+            [("capture-mods-only", "7:E0+ 7:E1+ 7:E1- 7:E0-")],
+            [("capture-consumer", "7:E3+ C:E9+ C:E9- 7:E3-")],
+            [("capture-esc-cancel", "7:29+ 7:29-")],
+        ]
+        if let f = env["LAYERVIEWER_SNAPSHOT_CAPTURE_FEED"] {
+            guard KeyCapture.parseFeed(f) != nil else {
+                FileHandle.standardError.write(Data("LAYERVIEWER_SNAPSHOT_CAPTURE_FEED を読めません: \(f)\n".utf8))
+                exit(1)
+            }
+            captures.append([("capture-custom", f)])
+        }
+        for steps in captures {
+            print(e.snapshotCapture(km: km, layer: 0, select: 1, steps: steps, dir: dir))
+        }
+        if env["LAYERVIEWER_SNAPSHOT_CAPTURE_OPEN"] == "1" {
+            // 全キーボードの観測を開けるか（入力は読まずにすぐ閉じる）
+            let m = KeyCaptureMonitor()
+            let ok = m.start()
+            m.stop()
+            print("全キーボードの観測: \(ok ? "開けた" : "開けない")（入力監視の許可: \(InputMonitoring.granted)）")
+        }
         // 常駐の小窓（共通化した描き方で変わっていないか）
         let v = KeyboardView()
         v.km = km

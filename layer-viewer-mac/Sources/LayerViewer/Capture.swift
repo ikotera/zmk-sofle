@@ -58,6 +58,54 @@ final class SofleKeyboardMonitor {
     }
 }
 
+/// 「キーを押して割り当て」の待ち受け中だけ開く、全キーボードの観測（S5）。
+/// キーボード（Usage 1/6）とコンシューマ（Usage 0x0C/1）の機器から、Usage Page 7 と 0x0C の押下・解放を読む。
+/// 横取りはしないので、記録用の SofleKeyboardMonitor（別のマネージャー）には影響しない。
+final class KeyCaptureMonitor {
+    var onKey: ((_ page: UInt32, _ usage: UInt32, _ down: Bool) -> Void)?
+    private var manager: IOHIDManager?
+
+    /// 開けたら true（入力監視の許可が無いと開けない）
+    func start() -> Bool {
+        guard manager == nil else { return true }
+        let m = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        IOHIDManagerSetDeviceMatchingMultiple(m, [
+            [kIOHIDDeviceUsagePageKey: kHIDPage_GenericDesktop, kIOHIDDeviceUsageKey: kHIDUsage_GD_Keyboard],
+            [kIOHIDDeviceUsagePageKey: kHIDPage_Consumer, kIOHIDDeviceUsageKey: kHIDUsage_Csmr_ConsumerControl],
+        ] as CFArray)
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDManagerRegisterInputValueCallback(m, { ctx, _, _, value in
+            let element = IOHIDValueGetElement(value)
+            let page = IOHIDElementGetUsagePage(element)
+            guard page == kHIDPage_KeyboardOrKeypad || page == kHIDPage_Consumer else { return }
+            guard !IOHIDElementIsRelative(element) else { return }  // マウスの横スクロール（AC Pan）等
+            let v = IOHIDValueGetIntegerValue(value)
+            guard v == 0 || v == 1 else { return }
+            Unmanaged<KeyCaptureMonitor>.fromOpaque(ctx!).takeUnretainedValue()
+                .onKey?(page, IOHIDElementGetUsage(element), v == 1)
+        }, ctx)
+        IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+        // Karabiner-Elements などが専有している機器（内蔵キーボード等）があると、他の機器は開けても
+        // kIOReturnExclusiveAccess が返る。専有された機器の入力は Karabiner の仮想キーボードから届くので続ける
+        let r = IOHIDManagerOpen(m, IOOptionBits(kIOHIDOptionsTypeNone))
+        if debugLog { FileHandle.standardError.write(Data("key capture open 0x\(String(UInt32(bitPattern: r), radix: 16))\n".utf8)) }
+        guard r == kIOReturnSuccess || r == kIOReturnExclusiveAccess else {
+            IOHIDManagerUnscheduleFromRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+            return false
+        }
+        manager = m
+        return true
+    }
+
+    func stop() {
+        guard let m = manager else { return }
+        IOHIDManagerRegisterInputValueCallback(m, nil, nil)
+        IOHIDManagerClose(m, IOOptionBits(kIOHIDOptionsTypeNone))
+        IOHIDManagerUnscheduleFromRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+        manager = nil
+    }
+}
+
 final class KeyEventTap {
     /// rawTime は CGEvent の timestamp（単位は Clock.normalize で解釈する）
     var onKey: ((_ keyCode: Int, _ down: Bool, _ autorepeat: Bool, _ rawTime: UInt64) -> Void)?
