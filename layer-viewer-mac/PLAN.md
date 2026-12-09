@@ -468,17 +468,17 @@ layer-viewer-mac/            Swift パッケージ
 | 2026-10-15 | Zephyr のアプリで、ライブラリの関数の所要時間を測るには、リンカーの `--wrap=<関数名>`（`zephyr_ld_options`）で呼び出しを受けて `__real_<関数名>` を呼ぶ | S3 | distill 済み → [[Zephyrでの停止時間と関数の所要時間の計測]] |
 | 2026-10-15 | ワークキューの停止を測るには、タイマーから計測用の仕事を投入し、前の仕事が残っていれば投入し直さない。実行までの時間が止まっていた時間になる | S3 | distill 済み → [[Zephyrでの停止時間と関数の所要時間の計測]] |
 | 2026-10-13 | Apple Development の証明書で署名すると、ad-hoc 署名と違って TCC（入力監視など）の許可が再ビルド後も残る（推測。再インストール後に許可を出し直さずに記録が始まった） | S1 | distill 済み → [[macOSの入力監視の許可とコード署名]] |
-| 2026-12-09 | ZMK Studio RPC（nanopb）は oneof の値を 0 でも送る（`check_unsaved_changes` の false、`set_layer_binding` の OK、定数 0 の選択肢）。応答に欄が無ければ「既定値」ではなく解釈の失敗として扱える | S4 | 候補 |
-| 2026-12-09 | ZMK v0.3 の `get_behavior_details` は、引数を取る動作でも metadata を返さないものがある（External Power・mouse_move・mouse_scroll）。編集の UI は「引数なし」と決めつけず、今の引数を保つ | S4 | 候補 |
-| 2026-12-09 | ZMK v0.3 の `set_layer_binding` は引数を検証し、無いレイヤーへの `&mo` は INVALID_PARAMETERS で拒否して RAM も変えない（実機で確認）。拒否された書き込みは往復の後片付けが要らない | S4 | 候補 |
-| 2026-12-09 | 実機を使う XCTest は環境変数で門を付け（`XCTSkipUnless`）、応答のフレームを 16 進で書き出して単体テストのフィクスチャにすると、普段の `swift test` は実機なしで同じバイト列を検証できる | S4 | 候補 |
-| 2026-12-09 | AppKit のビューを `bitmapImageRepForCachingDisplay` で書き出すと、窓の背景は contentView の外で描かれるため透明になり、標準のラベル（黒い文字）が見えない。先に `windowBackgroundColor` で塗る | S4 | 候補 |
-| 2026-12-09 | 全キーボードを IOHIDManager で開くと、Karabiner-Elements が内蔵キーボードを専有しているため `IOHIDManagerOpen` が `kIOReturnExclusiveAccess`（0xe00002c5）を返す。機器ごとの `IOHIDDeviceOpen` では他の機器は開ける。成功だけを見ると、全キーボードの観測が常に失敗する | S5 | 候補 |
-| 2026-12-09 | キーを捕まえる画面では、`NSEvent.addLocalMonitorForEvents` で nil を返すとキー入力（ショートカットを含む）をビープなしで捨てられる。HID で確定したら、押したキーを離し終えるまで捨て続ける（HID のコールバックは同じ押下の NSEvent より先に届きうる。推測） | S5 | 候補 |
-| 2026-12-09 | CGEvent で送った擬似のキーは IOHIDManager には届かない。HID を読む画面は、コールバックと同じ関数へ擬似の列を流し込む試験用の入口を作り、オフスクリーンで PNG にして確かめる | S5 | 候補 |
+| 2026-12-09 | ZMK Studio RPC（nanopb）は oneof の値を 0 でも送る（`check_unsaved_changes` の false、`set_layer_binding` の OK、定数 0 の選択肢）。応答に欄が無ければ「既定値」ではなく解釈の失敗として扱える | S4 | distill 済み → [[ZMK Studio RPCのメッセージ構造]] |
+| 2026-12-09 | ZMK v0.3 の `get_behavior_details` は、引数を取る動作でも metadata を返さないものがある（External Power・mouse_move・mouse_scroll）。編集の UI は「引数なし」と決めつけず、今の引数を保つ | S4 | distill 済み → [[ZMK Studio RPCのメッセージ構造]] |
+| 2026-12-09 | ZMK v0.3 の `set_layer_binding` は引数を検証し、無いレイヤーへの `&mo` は INVALID_PARAMETERS で拒否して RAM も変えない（実機で確認）。拒否された書き込みは往復の後片付けが要らない | S4 | distill 済み → [[ZMK Studio RPCのメッセージ構造]] |
+| 2026-12-09 | 実機を使う XCTest は環境変数で門を付け（`XCTSkipUnless`）、応答のフレームを 16 進で書き出して単体テストのフィクスチャにすると、普段の `swift test` は実機なしで同じバイト列を検証できる | S4 | distill 済み → [[実機XCTestの門とフレームのフィクスチャ]] |
+| 2026-12-09 | AppKit のビューを `bitmapImageRepForCachingDisplay` で書き出すと、窓の背景は contentView の外で描かれるため透明になり、標準のラベル（黒い文字）が見えない。先に `windowBackgroundColor` で塗る | S4 | distill 済み → [[macOS GUIアプリの自動操作テスト]] |
+| 2026-12-09 | 全キーボードを IOHIDManager で開くと、Karabiner-Elements が内蔵キーボードを専有しているため `IOHIDManagerOpen` が `kIOReturnExclusiveAccess`（0xe00002c5）を返す。機器ごとの `IOHIDDeviceOpen` では他の機器は開ける。成功だけを見ると、全キーボードの観測が常に失敗する | S5 | distill 済み → [[IOHIDManagerの全キーボード観測とKarabinerの専有]] |
+| 2026-12-09 | キーを捕まえる画面では、`NSEvent.addLocalMonitorForEvents` で nil を返すとキー入力（ショートカットを含む）をビープなしで捨てられる。HID で確定したら、押したキーを離し終えるまで捨て続ける（HID のコールバックは同じ押下の NSEvent より先に届きうる。推測） | S5 | distill 済み → [[キー捕捉画面での入力の飲み込み]] |
+| 2026-12-09 | CGEvent で送った擬似のキーは IOHIDManager には届かない。HID を読む画面は、コールバックと同じ関数へ擬似の列を流し込む試験用の入口を作り、オフスクリーンで PNG にして確かめる | S5 | distill 済み → [[macOS GUIアプリの自動操作テスト]] |
 | 2026-12-09 | 一括の書き込みは「渡した順に送り、失敗で止め、成功・失敗・未送信を返す」関数をコアに置き、送る関数を引数にする。止め方を実機なしで単体テストでき、実機の試験では拒否される値を先頭に置けば「残りを送らない」を RAM を変えずに確かめられる | S6 | 候補 |
 | 2026-12-09 | Swift の合成 Codable は Optional の欄を `decodeIfPresent`・`encodeIfPresent` で扱う。JSON Lines の記録に Optional の欄を足しても旧い行を読め、nil なら旧い形のまま書く（実際の行で往復を単体テストする） | S6 | 候補 |
-| 2026-12-09 | NSStackView の distribution の既定は `.gravityAreas` で、行の中の1つを伸ばすには `.fill` にしてそのビューの hugging priority を下げる。高さを固定した欄は `setViews(_:in: .top)` で上に詰める | S4 | 候補 |
+| 2026-12-09 | NSStackView の distribution の既定は `.gravityAreas` で、行の中の1つを伸ばすには `.fill` にしてそのビューの hugging priority を下げる。高さを固定した欄は `setViews(_:in: .top)` で上に詰める | S4 | distill 済み → [[NSStackViewのdistributionと詰め方]] |
 
 ---
 
@@ -490,6 +490,7 @@ layer-viewer-mac/            Swift パッケージ
 | 2026-12-09 | S6 を実装（v1.5.0）。§8.11 に実装・確かめたこと・確かめていないこと、§9 に Q16〜Q20、§12 に気づき 2 件 |
 | 2026-12-09 | S5 を実装（v1.4.0）。§8.10 に S5 の実装・確かめたこと・確かめていないこと、§9 に Q12〜Q15、§12 に気づき 3 件。HANDOVER §6 に Karabiner の専有の項を追加 |
 | 2026-12-09 | S4 を実装（v1.3.0）。§8.10 に実装・確かめたこと・確かめていないこと、§9 に Q10・Q11、§12 に気づき 6 件 |
+| 2026-12-09 | §12 の台帳（S4・S5 の9件）を distill（knowledge-base の [[Layer Viewerのキーマップ編集]] ほか） |
 | 2026-12-09 | R-013（複数のキーの一括変更）を転記し S6 を設計（§8.11）。S4・S5 の AI の判断（Q10〜Q15）を利用者が了承 |
 | 2026-12-09 | R-010〜R-012（キーアサインの変更）を転記し、S4・S5 を設計（§8.10、§9 Q7〜Q9）。§2・§5 を書き込みありに改訂 |
 | 2026-12-09 | 要望の原文を WISHLIST.md へ移行（§7.1）。チャットでの依頼だった R-001〜R-008 の文を原文として置いた |
