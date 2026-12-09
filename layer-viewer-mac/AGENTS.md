@@ -5,6 +5,7 @@ AI エージェント（Claude Code・Codex・Gemini）向けの入口。詳細�
 ## 最初に読む
 
 1. `PLAN.md`（唯一の正本。目的・仕様・要望・ステップ・版・計測・気づきの台帳）
+   - 経緯の要約と、作業前に知っておくべきことは `HANDOVER.md`（2026-12-09 時点）
 2. dotfiles の開発規約（ローカル `~/Github/dotfiles/shared-references/dev/`、クラウド `~/dotfiles/shared-references/dev/`）: `workflow.md`・`principles.md`・`versioning.md`。読めない環境では下の「規則の要約」に従う。
 
 ## 規則の要約
