@@ -120,27 +120,29 @@ final class HIDLink {
 
 // MARK: - 描画
 
-final class KeyboardView: NSView {
-    var km: KeymapData?
-    var layerMask: UInt32 = 1
-    var pressed = Set<Int>()
-    var connected: String?
-    var message: String?
-    var recording = false
-
-    override var isFlipped: Bool { true }
-    override var mouseDownCanMoveWindow: Bool { true }
-
-    private static func rgb(_ hex: UInt32, _ a: CGFloat = 1) -> NSColor {
+/// 色（ZMK Studio のキーマップ画面に合わせた暗い配色）
+enum Palette {
+    static func rgb(_ hex: UInt32, _ a: CGFloat = 1) -> NSColor {
         NSColor(srgbRed: CGFloat(hex >> 16 & 0xff) / 255, green: CGFloat(hex >> 8 & 0xff) / 255,
                 blue: CGFloat(hex & 0xff) / 255, alpha: a)
     }
-    private let cBg = rgb(0x14171c), cKey = rgb(0x222730), cEdge = rgb(0x2b313b)
-    private let cText = rgb(0xe8eaee), cMuted = rgb(0x8a919d), cDim = rgb(0x5b6270)
-    private let cAccent = rgb(0x7b7cf6), cLayer = rgb(0x4fb3a9), cSys = rgb(0xd79b5a), cOk = rgb(0x57c78a)
+    static let bg = rgb(0x14171c), key = rgb(0x222730), edge = rgb(0x2b313b)
+    static let text = rgb(0xe8eaee), muted = rgb(0x8a919d), dim = rgb(0x5b6270)
+    static let accent = rgb(0x7b7cf6), layer = rgb(0x4fb3a9), sys = rgb(0xd79b5a), ok = rgb(0x57c78a)
+}
 
-    static let header: CGFloat = 24, margin: CGFloat = 8
+/// 1 キーの描き方。常駐の小窓と編集の窓で共用する
+struct KeyStyle {
+    var fill: NSColor?
+    var stroke: NSColor
+    var strokeWidth: CGFloat = 1
+    var text: NSColor
+    var sub: NSColor            // Shift 時の文字
+    var hold: NSColor           // ホールド時の動作
+    var mark: NSColor? = nil    // 左上の印（編集の窓: 未保存の変更）
+}
 
+enum KeyPainter {
     /// キー配置全体の範囲（キー単位）。回転したキーは四隅で計算する
     static func bounds(_ keys: [KeyAttr]) -> CGRect {
         var minX = CGFloat.infinity, minY = CGFloat.infinity, maxX = -CGFloat.infinity, maxY = -CGFloat.infinity
@@ -155,6 +157,83 @@ final class KeyboardView: NSView {
         }
         return keys.isEmpty ? CGRect(x: 0, y: 0, width: 14, height: 5) : CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
+
+    /// (ox, oy) はキー座標の原点が来る位置（ビューの座標、上が 0 の flipped）
+    static func draw(_ k: KeyAttr, label lab: KeyLabel, unit U: CGFloat, ox: CGFloat, oy: CGFloat,
+                     style: KeyStyle, showShift: Bool) {
+        NSGraphicsContext.saveGraphicsState()
+        let t = NSAffineTransform()
+        t.translateX(by: ox + CGFloat(k.rx) / 100 * U, yBy: oy + CGFloat(k.ry) / 100 * U)
+        t.rotate(byDegrees: CGFloat(k.r) / 100)
+        t.translateX(by: -CGFloat(k.rx) / 100 * U, yBy: -CGFloat(k.ry) / 100 * U)
+        t.concat()
+
+        let x = CGFloat(k.x) / 100 * U, y = CGFloat(k.y) / 100 * U
+        let w = CGFloat(k.width) / 100 * U, h = CGFloat(k.height) / 100 * U
+        let rect = CGRect(x: x + 2, y: y + 2, width: w - 4, height: h - 4)
+        let path = NSBezierPath(roundedRect: rect, xRadius: U * 0.12, yRadius: U * 0.12)
+        if let fill = style.fill { fill.setFill(); path.fill() }
+        style.stroke.setStroke()
+        path.lineWidth = style.strokeWidth
+        path.stroke()
+        if let mark = style.mark {
+            mark.setFill()
+            NSBezierPath(ovalIn: CGRect(x: x + U * 0.1, y: y + U * 0.1, width: U * 0.14, height: U * 0.14)).fill()
+        }
+
+        let lines = lab.main.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let longest = lines.map { $0.count }.max() ?? 0
+        let base: CGFloat = lines.count > 1 ? 13 : longest <= 1 ? 26 : longest <= 2 ? 20 : longest <= 4 ? 15 : longest <= 6 ? 12 : 10
+        let fs = base * U / 60, lh = fs * 1.15
+        let cx = x + w / 2, cy = y + h / 2 - (lab.hold != nil ? U * 0.1 : 0)
+        for (i, s) in lines.enumerated() {
+            text(s, at: CGPoint(x: cx, y: cy + (CGFloat(i) - CGFloat(lines.count - 1) / 2) * lh), size: fs, color: style.text)
+        }
+        if showShift, let s = lab.shift {
+            text(s, at: CGPoint(x: x + w - U * 0.2, y: y + U * 0.22), size: 11 * U / 60, color: style.sub)
+        }
+        if let hold = lab.hold {
+            text(hold, at: CGPoint(x: cx, y: y + h - U * 0.2), size: 10 * U / 60, color: style.hold)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    static func text(_ s: String, at p: CGPoint, size: CGFloat, color: NSColor, weight: NSFont.Weight = .regular) {
+        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: size, weight: weight), .foregroundColor: color]
+        let sz = (s as NSString).size(withAttributes: attrs)
+        (s as NSString).draw(at: CGPoint(x: p.x - sz.width / 2, y: p.y - sz.height / 2), withAttributes: attrs)
+    }
+
+    /// ラベルの種類ごとの文字色
+    static func color(for kind: LabelKind) -> NSColor {
+        switch kind {
+        case .layer: return Palette.layer
+        case .sys: return Palette.sys
+        case .trans: return Palette.dim
+        default: return Palette.text
+        }
+    }
+}
+
+final class KeyboardView: NSView {
+    var km: KeymapData?
+    var layerMask: UInt32 = 1
+    var pressed = Set<Int>()
+    var connected: String?
+    var message: String?
+    var recording = false
+    var unsaved = false   // 編集の窓に未保存の変更がある
+
+    override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    private let cBg = Palette.bg, cKey = Palette.key, cEdge = Palette.edge
+    private let cMuted = Palette.muted, cDim = Palette.dim
+    private let cAccent = Palette.accent, cLayer = Palette.layer, cOk = Palette.ok
+
+    static let header: CGFloat = 24, margin: CGFloat = 8
+
+    static func bounds(_ keys: [KeyAttr]) -> CGRect { KeyPainter.bounds(keys) }
 
     override func draw(_ dirtyRect: NSRect) {
         let bg = NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10)
@@ -181,48 +260,13 @@ final class KeyboardView: NSView {
             let lab = resolved.map { Labels.label($0.binding, km: km, host: host) } ?? KeyLabel(main: "", kind: .none)
             let isPressed = pressed.contains(pos)
 
-            NSGraphicsContext.saveGraphicsState()
-            let t = NSAffineTransform()
-            t.translateX(by: ox + CGFloat(k.rx) / 100 * U, yBy: oy + CGFloat(k.ry) / 100 * U)
-            t.rotate(byDegrees: CGFloat(k.r) / 100)
-            t.translateX(by: -CGFloat(k.rx) / 100 * U, yBy: -CGFloat(k.ry) / 100 * U)
-            t.concat()
-
-            let x = CGFloat(k.x) / 100 * U, y = CGFloat(k.y) / 100 * U
-            let w = CGFloat(k.width) / 100 * U, h = CGFloat(k.height) / 100 * U
-            let rect = CGRect(x: x + 2, y: y + 2, width: w - 4, height: h - 4)
-            let path = NSBezierPath(roundedRect: rect, xRadius: U * 0.12, yRadius: U * 0.12)
-            if isPressed { cAccent.setFill(); path.fill() }
-            else if lab.kind != .none { cKey.setFill(); path.fill() }
-            (isPressed ? cAccent : cEdge).setStroke()
-            path.lineWidth = 1
-            path.stroke()
-
-            var color: NSColor
-            switch lab.kind {
-            case .layer: color = cLayer
-            case .sys: color = cSys
-            case .trans: color = cDim
-            default: color = cText
-            }
+            var color = KeyPainter.color(for: lab.kind)
             if from != top && lab.kind != .none { color = cDim }
             if isPressed { color = .white }
-
-            let lines = lab.main.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-            let longest = lines.map { $0.count }.max() ?? 0
-            let base: CGFloat = lines.count > 1 ? 13 : longest <= 1 ? 26 : longest <= 2 ? 20 : longest <= 4 ? 15 : longest <= 6 ? 12 : 10
-            let fs = base * U / 60, lh = fs * 1.15
-            let cx = x + w / 2, cy = y + h / 2 - (lab.hold != nil ? U * 0.1 : 0)
-            for (i, s) in lines.enumerated() {
-                text(s, at: CGPoint(x: cx, y: cy + (CGFloat(i) - CGFloat(lines.count - 1) / 2) * lh), size: fs, color: color)
-            }
-            if showShift, let s = lab.shift {
-                text(s, at: CGPoint(x: x + w - U * 0.2, y: y + U * 0.22), size: 11 * U / 60, color: isPressed ? .white : cMuted)
-            }
-            if let hold = lab.hold {
-                text(hold, at: CGPoint(x: cx, y: y + h - U * 0.2), size: 10 * U / 60, color: isPressed ? .white : cLayer)
-            }
-            NSGraphicsContext.restoreGraphicsState()
+            let style = KeyStyle(fill: isPressed ? cAccent : lab.kind != .none ? cKey : nil,
+                                 stroke: isPressed ? cAccent : cEdge, text: color,
+                                 sub: isPressed ? .white : cMuted, hold: isPressed ? .white : cLayer)
+            KeyPainter.draw(k, label: lab, unit: U, ox: ox, oy: oy, style: style, showShift: showShift)
         }
     }
 
@@ -250,9 +294,9 @@ final class KeyboardView: NSView {
         NSBezierPath(ovalIn: dot).fill()
         let font = NSFont.systemFont(ofSize: 10)
         var right = dot.minX - 6
-        let status = (recording ? "● 記録中  " : "") + "v\(appVersion)"
+        let status = (unsaved ? "未保存の編集あり  " : "") + (recording ? "● 記録中  " : "") + "v\(appVersion)"
         let sw = (status as NSString).size(withAttributes: [.font: font]).width
-        text(status, at: CGPoint(x: right - sw / 2, y: y), size: 10, color: cDim)
+        text(status, at: CGPoint(x: right - sw / 2, y: y), size: 10, color: unsaved ? Palette.sys : cDim)
         right -= sw + 10
         if let message {
             let w = (message as NSString).size(withAttributes: [.font: font]).width
@@ -261,9 +305,7 @@ final class KeyboardView: NSView {
     }
 
     private func text(_ s: String, at p: CGPoint, size: CGFloat, color: NSColor, weight: NSFont.Weight = .regular) {
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: size, weight: weight), .foregroundColor: color]
-        let sz = (s as NSString).size(withAttributes: attrs)
-        (s as NSString).draw(at: CGPoint(x: p.x - sz.width / 2, y: p.y - sz.height / 2), withAttributes: attrs)
+        KeyPainter.text(s, at: p, size: size, color: color, weight: weight)
     }
 }
 
@@ -275,6 +317,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let hid = HIDLink()
     private var statusItem: NSStatusItem!
     private var fetching = false
+    /// 編集の窓は初めて開くときに作る（常駐中のメモリを増やさない）
+    private var editorIfCreated: EditorWindowController?
+    private var editorUnsaved: Bool { editorIfCreated?.hasUnsaved ?? false }
+    private var editor: EditorWindowController {
+        if let e = editorIfCreated { return e }
+        let e = EditorWindowController()
+        e.onKeymapChanged = { [weak self] km, persist in
+            guard let self else { return }
+            if persist { km.saveCache() }
+            self.view.km = km
+            self.resize()
+        }
+        e.onStateChanged = { [weak self] in self?.editorStateChanged() }
+        editorIfCreated = e
+        return e
+    }
 
     // 記録（キーリピートの調査）
     private let keyboardMonitor = SofleKeyboardMonitor()
@@ -287,6 +345,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        if let dir = ProcessInfo.processInfo.environment["LAYERVIEWER_SNAPSHOT"] {
+            return runSnapshot(dir: URL(fileURLWithPath: dir))
+        }
         panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
@@ -429,6 +490,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func fetchKeymap() {
+        // 編集の窓がポートを使っている間は、その窓で読み直す
+        if let e = editorIfCreated, e.isOpen { return e.reload() }
         guard !fetching else { return }
         fetching = true
         view.message = "キーマップ取得中…"
@@ -462,6 +525,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildMenu()
     }
 
+    /// 編集の窓の未保存の状態を、メニューバーと小窓に出す
+    private func editorStateChanged() {
+        let unsaved = editorUnsaved
+        statusItem?.button?.title = unsaved ? "⌨•" : "⌨"
+        if view.unsaved != unsaved { view.unsaved = unsaved; view.needsDisplay = true }
+        rebuildMenu()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard editorUnsaved else { return .terminateNow }
+        editor.confirmUnsaved(action: "Layer Viewer を終了する") { ok in sender.reply(toApplicationShouldTerminate: ok) }
+        return .terminateLater
+    }
+
+    // MARK: 画面の確認（LAYERVIEWER_SNAPSHOT=<フォルダ>。常駐の機能は動かさず、PNG を書いて終わる）
+
+    private func runSnapshot(dir: URL) {
+        let env = ProcessInfo.processInfo.environment
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if env["LAYERVIEWER_SNAPSHOT_LIVE"] == "1" {
+            // キーボードから読み込む経路（StudioLink → 読み込み → 編集の窓）の確認。書き込みはしない
+            let e = EditorWindowController()
+            e.snapshotLive(to: dir.appendingPathComponent("editor-live.png")) { msg in
+                print(msg)
+                exit(0)
+            }
+            editorIfCreated = e
+            return
+        }
+        let path = env["LAYERVIEWER_SNAPSHOT_KEYMAP"].map { URL(fileURLWithPath: $0) } ?? KeymapData.cacheURL
+        guard let data = try? Data(contentsOf: path), let km = try? JSONDecoder().decode(KeymapData.self, from: data) else {
+            FileHandle.standardError.write(Data("keymap を読めません: \(path.path)\n".utf8))
+            exit(1)
+        }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let e = EditorWindowController()
+        func id(_ name: String) -> Int { Int(km.behaviors.first { $0.value == name }?.key ?? "0") ?? 0 }
+        let shots: [(String, Int, Int, Binding?)] = [
+            ("editor-m0-kp", 0, 1, nil),
+            ("editor-m0-kp-mods", 0, 1, Binding(behaviorId: id("Key Press"), param1: HidKey(page: 7, id: 0x1F, mods: 0x22).param)),
+            ("editor-m3-trans", 3, 0, nil),
+            ("editor-layertap", 0, 30, Binding(behaviorId: id("Layer-Tap"), param1: 2, param2: HidKey(page: 7, id: 0x2C).param)),
+            ("editor-bluetooth", 2, 7, Binding(behaviorId: id("Bluetooth"), param1: 3, param2: 2)),
+        ]
+        for (name, layer, pos, draft) in shots {
+            e.snapshot(km: km, layer: min(layer, km.layers.count - 1), select: pos, draft: draft,
+                       to: dir.appendingPathComponent("\(name).png"))
+        }
+        // 常駐の小窓（共通化した描き方で変わっていないか）
+        let v = KeyboardView()
+        v.km = km
+        v.unsaved = true
+        let U = CGFloat(Settings.unit), b = KeyboardView.bounds(km.keys)
+        v.frame = NSRect(x: 0, y: 0, width: b.width * U + KeyboardView.margin * 2,
+                         height: b.height * U + KeyboardView.margin * 2 + KeyboardView.header)
+        if let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
+            v.cacheDisplay(in: v.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("overlay.png"))
+        }
+        print("snapshot: \(dir.path)")
+        exit(0)
+    }
+
     private func rebuildMenu() {
         let m = NSMenu()
         func item(_ title: String, _ sel: Selector, on: Bool = false, tag: Int = 0) {
@@ -471,6 +597,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         item(panel.isVisible ? "表示を隠す" : "表示する", #selector(toggleVisible))
         item("キーマップ再取得（USB）", #selector(refetch))
+        item(editorUnsaved ? "キーマップを編集…（未保存の変更あり）" : "キーマップを編集…", #selector(openEditor))
+        item("元に戻す（最後に保存したキーの編集）", #selector(undoEdit))
         m.addItem(.separator())
         item("ホスト配列: US", #selector(setHost), on: Settings.host == .us, tag: 0)
         item("ホスト配列: JIS", #selector(setHost), on: Settings.host == .jis, tag: 1)
@@ -502,6 +630,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildMenu()
     }
     @objc private func refetch() { fetchKeymap() }
+    @objc private func openEditor() {
+        // 再取得の途中はポートを使っているので、重ねて開かない
+        guard !fetching else { return flash("キーマップの取得中です。終わってから開いてください") }
+        editor.show()
+    }
+    @objc private func undoEdit() {
+        guard !fetching else { return flash("キーマップの取得中です。終わってから操作してください") }
+        if editorIfCreated?.isOpen == true { editor.show(); editor.undoLastSaved() }
+        else { editor.show { [weak self] in self?.editor.undoLastSaved() } }
+    }
     @objc private func toggleRecording() {
         Settings.recording.toggle()
         Settings.recording ? startRecording() : stopRecording()

@@ -1,5 +1,6 @@
-// ZMK Studio RPC（USB シリアル）でキーマップを読み出す最小実装。
+// ZMK Studio RPC（USB シリアル）でキーマップを読み書きする最小実装。
 // 依存を増やさないため、必要なメッセージだけを手書きの protobuf で扱う。
+// 書き込み（set_layer_binding・save_changes・discard_changes）のメッセージは StudioEdit.swift。
 import Foundation
 
 // MARK: - データモデル（取得結果。JSON でキャッシュする）
@@ -34,17 +35,23 @@ public struct KeymapData: Codable {
     public var keys: [KeyAttr] = []
     public var layers: [Layer] = []
     public var behaviors: [String: String] = [:]  // behavior id → 表示名
+    /// 動作ごとの引数の種類（編集の窓で使う。v1.3.0 より前のキャッシュには無い）
+    public var behaviorDetails: [BehaviorDetails]? = nil
 
-    public init(keys: [KeyAttr] = [], layers: [Layer] = [], behaviors: [String: String] = [:]) {
-        self.keys = keys; self.layers = layers; self.behaviors = behaviors
+    public init(keys: [KeyAttr] = [], layers: [Layer] = [], behaviors: [String: String] = [:],
+                behaviorDetails: [BehaviorDetails]? = nil) {
+        self.keys = keys; self.layers = layers; self.behaviors = behaviors; self.behaviorDetails = behaviorDetails
     }
 
-    public static var cacheURL: URL {
+    /// ~/Library/Application Support/LayerViewer/
+    public static var supportDirectory: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("LayerViewer", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("keymap.json")
+        return dir
     }
+
+    public static var cacheURL: URL { supportDirectory.appendingPathComponent("keymap.json") }
 
     public static func loadCache() -> KeymapData? {
         guard let data = try? Data(contentsOf: cacheURL) else { return nil }
@@ -114,6 +121,10 @@ enum Proto {
     }
 
     static func zigzag(_ v: UInt64) -> Int { Int(Int64(bitPattern: (v >> 1) ^ (0 &- (v & 1)))) }
+    static func zigzagEncode(_ n: Int) -> UInt64 {
+        let v = Int64(n)
+        return UInt64(bitPattern: (v << 1) ^ (v >> 63))
+    }
 
     static func varint(_ v: UInt64) -> [UInt8] {
         var v = v, out: [UInt8] = []
@@ -134,8 +145,8 @@ extension Array where Element == ProtoField {
     func all(_ n: Int) -> [ProtoField] { filter { $0.number == n } }
 }
 
-public enum StudioError: LocalizedError {
-    case noPort, busy(String), timeout, decode, locked, rpc(String)
+public enum StudioError: LocalizedError, Equatable {
+    case noPort, busy(String), timeout, decode, locked, rpc(String), io(String)
     public var errorDescription: String? {
         switch self {
         case .noPort: return "キーボードのシリアルポートが見つかりません（左手を USB 接続してください）"
@@ -143,7 +154,7 @@ public enum StudioError: LocalizedError {
         case .timeout: return "キーボードから応答がありません"
         case .decode: return "応答を解釈できません"
         case .locked: return "Studio がロック中です（studio_unlock を押してください）"
-        case .rpc(let m): return m
+        case .rpc(let m), .io(let m): return m
         }
     }
 }
@@ -154,10 +165,14 @@ public final class StudioClient {
     private let fd: Int32
     private var nextId: UInt64 = 1
     private var rx: [UInt8] = []
+    /// 直前の応答のフレーム（エスケープを外したもの）。実機の応答を単体テストの入力に記録するため
+    public private(set) var lastFrame: Data?
+    public let path: String
 
-    private static let SOF: UInt8 = 0xAB, ESC: UInt8 = 0xAC, EOF: UInt8 = 0xAD
+    static let SOF: UInt8 = 0xAB, ESC: UInt8 = 0xAC, EOF: UInt8 = 0xAD
 
     init(path: String) throws {
+        self.path = path
         fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
         guard fd >= 0 else { throw StudioError.busy(path) }
         var t = termios()
@@ -170,32 +185,52 @@ public final class StudioClient {
 
     deinit { close(fd) }
 
+    /// 送信するフレーム（SOF・ESC・EOF をエスケープする）
+    static func frame(requestId: UInt64, subsystem: Int, _ body: [UInt8]) -> [UInt8] {
+        let req = Proto.field(1, varint: requestId) + Proto.field(subsystem, bytes: body)
+        var frame: [UInt8] = [SOF]
+        for b in req {
+            if b == SOF || b == ESC || b == EOF { frame.append(ESC) }
+            frame.append(b)
+        }
+        frame.append(EOF)
+        return frame
+    }
+
+    /// 受信したフレーム 1 つを解釈する。要求 id の応答でなければ nil（通知・別の応答）。
+    /// 応答ならサブシステムの Response の中身を返す
+    static func response(_ msg: Data, requestId: UInt64, subsystem: Int) throws -> [ProtoField]? {
+        // Response { request_response = 1 | notification = 2 }
+        guard let rr = try Proto.parse(msg).first(1) else { return nil }
+        let fields = try Proto.parse(rr.bytes)
+        guard fields.first(1)?.varint ?? 0 == requestId else { return nil }
+        if let meta = fields.first(2) {
+            // meta.Response { no_response = 1 | simple_error = 2 }
+            let m = try Proto.parse(meta.bytes)
+            if let e = m.first(2) {
+                if e.varint == 1 { throw StudioError.locked }
+                let names = ["一般的なエラー", "解錠が必要", "RPC が見つからない", "要求を解釈できない", "応答を組み立てられない"]
+                throw StudioError.rpc("RPC エラー（\(Int(e.varint) < names.count ? names[Int(e.varint)] : "\(e.varint)")）")
+            }
+            throw StudioError.rpc("RPC エラー")
+        }
+        guard let sub = fields.first(subsystem) else { throw StudioError.decode }
+        return try Proto.parse(sub.bytes)
+    }
+
     /// サブシステム番号（3=core, 4=behaviors, 5=keymap）と、その Request の中身を送り、Response の中身を返す
     func call(subsystem: Int, _ body: [UInt8], timeout: Double = 2) throws -> [ProtoField] {
         let id = nextId; nextId += 1
-        let req = Proto.field(1, varint: id) + Proto.field(subsystem, bytes: body)
-        var frame: [UInt8] = [Self.SOF]
-        for b in req {
-            if b == Self.SOF || b == Self.ESC || b == Self.EOF { frame.append(Self.ESC) }
-            frame.append(b)
-        }
-        frame.append(Self.EOF)
-        guard write(fd, frame, frame.count) == frame.count else { throw StudioError.rpc("送信に失敗しました") }
+        let frame = Self.frame(requestId: id, subsystem: subsystem, body)
+        guard write(fd, frame, frame.count) == frame.count else { throw StudioError.io("キーボードへの送信に失敗しました") }
 
         let deadline = Date().addingTimeInterval(timeout)
         while true {
-            while let msg = takeFrame() {
-                // Response { request_response = 1 | notification = 2 }
-                guard let rr = try Proto.parse(msg).first(1) else { continue }
-                let fields = try Proto.parse(rr.bytes)
-                guard fields.first(1)?.varint ?? 0 == id else { continue }
-                if let meta = fields.first(2) {
-                    let m = try Proto.parse(meta.bytes)
-                    if m.first(2)?.varint == 1 { throw StudioError.locked }
-                    throw StudioError.rpc("RPC エラー")
+            while let msg = Self.takeFrame(&rx) {
+                if let r = try Self.response(msg, requestId: id, subsystem: subsystem) {
+                    lastFrame = msg
+                    return r
                 }
-                guard let sub = fields.first(subsystem) else { throw StudioError.decode }
-                return try Proto.parse(sub.bytes)
             }
             let remain = deadline.timeIntervalSinceNow
             guard remain > 0 else { throw StudioError.timeout }
@@ -204,34 +239,38 @@ public final class StudioClient {
                 var buf = [UInt8](repeating: 0, count: 4096)
                 let n = read(fd, &buf, buf.count)
                 if n > 0 { rx += buf[0..<n] }
+                else if n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR) {
+                    throw StudioError.io("シリアルポートが閉じられました（USB が外れた可能性）")
+                }
             }
         }
     }
 
     /// 受信バッファから 1 フレーム取り出してエスケープを外す
-    private func takeFrame() -> Data? {
-        guard let start = rx.firstIndex(of: Self.SOF) else { rx.removeAll(); return nil }
+    static func takeFrame(_ rx: inout [UInt8]) -> Data? {
+        guard let start = rx.firstIndex(of: SOF) else { rx.removeAll(); return nil }
         var out: [UInt8] = []
         var i = start + 1
         while i < rx.count {
             let b = rx[i]
-            if b == Self.ESC {
+            if b == ESC {
                 guard i + 1 < rx.count else { return nil }
                 out.append(rx[i + 1]); i += 2; continue
             }
-            if b == Self.EOF {
+            if b == EOF {
                 rx.removeSubrange(0...i)
                 return Data(out)
             }
-            if b == Self.SOF { rx.removeSubrange(0..<i); return takeFrame() }
+            if b == SOF { rx.removeSubrange(0..<i); return takeFrame(&rx) }
             out.append(b); i += 1
         }
         return nil
     }
 
-    // MARK: キーマップ一式の取得
+    // MARK: 接続とキーマップ一式の取得
 
-    public static func fetchKeymap() throws -> KeymapData {
+    /// キーボードのシリアルポートを探して開く（core.get_device_info で疎通確認）
+    public static func connect() throws -> StudioClient {
         let ports = (try? FileManager.default.contentsOfDirectory(atPath: "/dev"))?
             .filter { $0.hasPrefix("cu.usbmodem") }.sorted().map { "/dev/" + $0 } ?? []
         guard !ports.isEmpty else { throw StudioError.noPort }
@@ -239,8 +278,8 @@ public final class StudioClient {
         for port in ports {
             do {
                 let c = try StudioClient(path: port)
-                _ = try c.call(subsystem: 3, Proto.field(1, varint: 1), timeout: 1)  // core.get_device_info で疎通確認
-                return try c.readKeymap()
+                _ = try c.call(subsystem: 3, Proto.field(1, varint: 1), timeout: 1)
+                return c
             } catch {
                 lastError = error
             }
@@ -248,7 +287,10 @@ public final class StudioClient {
         throw lastError
     }
 
-    private func readKeymap() throws -> KeymapData {
+    public static func fetchKeymap() throws -> KeymapData { try connect().readKeymap() }
+
+    /// 物理配列・キーマップ・動作の一覧（引数の種類を含む）を読む
+    public func readKeymap() throws -> KeymapData {
         var km = KeymapData()
 
         // keymap.get_physical_layouts = 6 → PhysicalLayouts { active_layout_index = 1, layouts = 2 }
@@ -264,41 +306,31 @@ public final class StudioClient {
             km.keys.append(KeyAttr(width: z(1), height: z(2), x: z(3), y: z(4), r: z(5), rx: z(6), ry: z(7)))
         }
 
-        // keymap.get_keymap = 1 → Keymap { layers = 1 }
-        let kr = try call(subsystem: 5, Proto.field(1, varint: 1))
-        guard let kmf = kr.first(1) else { throw StudioError.decode }
-        for (i, lf) in try Proto.parse(kmf.bytes).all(1).enumerated() {
-            let f = try Proto.parse(lf.bytes)
-            var layer = Layer()
-            layer.id = Int(f.first(1)?.varint ?? 0)
-            layer.name = String(decoding: f.first(2)?.bytes ?? Data(), as: UTF8.self)
-            if layer.name.isEmpty { layer.name = "Layer \(i)" }
-            for bf in f.all(3) {
-                let b = try Proto.parse(bf.bytes)
-                layer.bindings.append(Binding(
-                    behaviorId: Proto.zigzag(b.first(1)?.varint ?? 0),
-                    param1: UInt32(truncatingIfNeeded: b.first(2)?.varint ?? 0),
-                    param2: UInt32(truncatingIfNeeded: b.first(3)?.varint ?? 0)))
-            }
-            km.layers.append(layer)
-        }
+        km.layers = try readLayers()
 
-        // behaviors.list_all_behaviors = 1 → { behaviors = 1 (packed) }
-        let lb = try call(subsystem: 4, Proto.field(1, varint: 1))
-        guard let lbf = lb.first(1) else { throw StudioError.decode }
-        var ids: [UInt64] = []
-        for f in try Proto.parse(lbf.bytes).all(1) {
-            ids += f.bytes.isEmpty ? [f.varint] : try Proto.packedVarints(f.bytes)
+        var details: [BehaviorDetails] = []
+        for id in try listBehaviors() {
+            let d = try behaviorDetails(id: id)
+            km.behaviors[String(id)] = d.name
+            details.append(d)
         }
-        // behaviors.get_behavior_details = 2 { behavior_id = 1 } → { display_name = 2 }
-        for id in ids {
-            let d = try call(subsystem: 4, Proto.field(2, bytes: Proto.field(1, varint: id)))
-            guard let df = d.first(2) else { continue }
-            let name = try Proto.parse(df.bytes).first(2)?.bytes ?? Data()
-            km.behaviors[String(id)] = String(decoding: name, as: UTF8.self)
-        }
-
+        km.behaviorDetails = details
         km.savedAt = Date()
         return km
+    }
+
+    /// keymap.get_keymap = 1 → Keymap { layers = 1 }
+    public func readLayers() throws -> [Layer] {
+        try StudioMessages.parseKeymap(call(subsystem: 5, StudioMessages.getKeymap))
+    }
+
+    /// behaviors.list_all_behaviors = 1 → { behaviors = 1 (packed) }
+    public func listBehaviors() throws -> [Int] {
+        try StudioMessages.parseBehaviorList(call(subsystem: 4, StudioMessages.listAllBehaviors))
+    }
+
+    /// behaviors.get_behavior_details = 2 { behavior_id = 1 } → { id = 1, display_name = 2, metadata = 3 }
+    public func behaviorDetails(id: Int) throws -> BehaviorDetails {
+        try StudioMessages.parseBehaviorDetails(call(subsystem: 4, StudioMessages.getBehaviorDetails(id: id)))
     }
 }

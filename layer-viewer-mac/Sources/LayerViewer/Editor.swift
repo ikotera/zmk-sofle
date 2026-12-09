@@ -1,0 +1,828 @@
+// キーマップの編集の窓（S4。PLAN §8.10）。ZMK Studio と同じく「動作＋引数」を選んで 1 キーずつ割り当てる。
+//   - 割り当てはキーボードの RAM だけ（set_layer_binding）。「保存」で save_changes、「破棄」で discard_changes
+//   - 保存の直前に前後の値を edits.jsonl に追記し、「元に戻す」で前の値に戻せる。最初の割り当ての前にキーマップ全体を控える
+//   - 窓を開いている間だけシリアルポートを開いたままにする。通信は専用のキューで行い、UI を止めない
+import AppKit
+import LayerViewerCore
+
+// MARK: - シリアル接続（編集の窓を開いている間だけ）
+
+final class StudioLink {
+    private let queue = DispatchQueue(label: "layerviewer.studio")
+    private var client: StudioClient?  // queue の上だけで触る
+
+    /// 通信を queue で行い、結果を main で返す。送受信の失敗のあとは次の要求でつなぎ直す
+    func run<T>(_ work: @escaping (StudioClient) throws -> T, done: @escaping (Result<T, Error>) -> Void) {
+        queue.async { [self] in
+            let result = Result<T, Error> {
+                if client == nil { client = try StudioClient.connect() }
+                return try work(client!)
+            }
+            if case .failure(let e) = result, let se = e as? StudioError {
+                switch se {
+                case .timeout, .io, .decode: client = nil
+                default: break
+                }
+            }
+            DispatchQueue.main.async { done(result) }
+        }
+    }
+
+    /// ポートを離す（ZMK Studio アプリなど他のアプリが使えるように）
+    func close() { queue.async { [self] in client = nil } }
+}
+
+// MARK: - キーボードの絵（選んだレイヤーの割り当てをそのまま描く。クリックで選択）
+
+final class EditorKeyboardView: NSView {
+    var km: KeymapData?
+    var layers: [Layer] = []
+    var layerIndex = 0
+    var selected: Int?
+    var changed = Set<Int>()   // 未保存の変更があるキー
+    var onSelect: ((Int) -> Void)?
+
+    static let unit: CGFloat = 46, margin: CGFloat = 10
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+
+    private var origin: CGPoint {
+        let b = KeyPainter.bounds(km?.keys ?? [])
+        return CGPoint(x: Self.margin - b.minX * Self.unit, y: Self.margin - b.minY * Self.unit)
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let b = KeyPainter.bounds(km?.keys ?? [])
+        return NSSize(width: b.width * Self.unit + Self.margin * 2, height: b.height * Self.unit + Self.margin * 2)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Palette.bg.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10).fill()
+        guard let km, layerIndex < layers.count else {
+            KeyPainter.text("キーマップを読み込んでいます…", at: CGPoint(x: bounds.midX, y: bounds.midY), size: 13, color: Palette.muted)
+            return
+        }
+        let o = origin, host = Settings.host
+        let bindings = layers[layerIndex].bindings
+        for (pos, k) in km.keys.enumerated() {
+            let lab = pos < bindings.count ? Labels.label(bindings[pos], km: km, host: host) : KeyLabel(main: "", kind: .none)
+            let isSel = pos == selected
+            let style = KeyStyle(fill: isSel ? Palette.accent.withAlphaComponent(0.35) : Palette.key,
+                                 stroke: isSel ? Palette.accent : Palette.edge, strokeWidth: isSel ? 2.5 : 1,
+                                 text: KeyPainter.color(for: lab.kind), sub: Palette.muted, hold: Palette.layer,
+                                 mark: changed.contains(pos) ? Palette.sys : nil)
+            KeyPainter.draw(k, label: lab, unit: Self.unit, ox: o.x, oy: o.y, style: style, showShift: Settings.showShift)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let km else { return }
+        let p = convert(event.locationInWindow, from: nil), o = origin
+        if let i = KeyGeometry.keyIndex(atX: Double((p.x - o.x) / Self.unit), y: Double((p.y - o.y) / Self.unit), keys: km.keys) {
+            onSelect?(i)
+        }
+    }
+}
+
+// MARK: - 編集の窓
+
+final class EditorWindowController: NSWindowController, NSWindowDelegate {
+    /// キーボードの割り当てが変わった（小窓の表示へ）。persist は keymap.json にも書くか
+    var onKeymapChanged: ((KeymapData, _ persist: Bool) -> Void)?
+    /// 未保存の状態が変わった（メニューの表示へ）
+    var onStateChanged: (() -> Void)?
+
+    private let link = StudioLink()
+    private var km: KeymapData?
+    private var details: [BehaviorDetails] = []
+    private var session: EditSession?
+    private var deviceUnsaved = false
+    private var reverts: [String: String] = [:]  // 「元に戻す」で変えたキー → 戻した記録の id
+    private var backupWritten = false
+    private var busy = false
+    private var layerIndex = 0
+    private var selected: Int?
+    private var draft: Binding?
+    private var afterLoad: (() -> Void)?
+
+    // 画面の部品
+    private let tabs = NSSegmentedControl()
+    private let keyboard = EditorKeyboardView()
+    private let keyTitle = NSTextField(labelWithString: "")
+    private let behaviorPopup = NSPopUpButton()
+    private let paramStack = NSStackView()
+    /// 割り当ての操作を並べる行。S5 で「キーを押して割り当て」をここに足す
+    let actionRow = NSStackView()
+    private let assignButton = NSButton(title: "割り当て", target: nil, action: nil)
+    private let preview = NSTextField(labelWithString: "")
+    private let status = NSTextField(wrappingLabelWithString: "")
+    private let reloadButton = NSButton(title: "読み直す", target: nil, action: nil)
+    private let undoButton = NSButton(title: "元に戻す", target: nil, action: nil)
+    private let discardButton = NSButton(title: "破棄", target: nil, action: nil)
+    private let saveButton = NSButton(title: "保存", target: nil, action: nil)
+
+    var isOpen: Bool { window?.isVisible ?? false }
+    var changeCount: Int { session?.changes.count ?? 0 }
+    var hasUnsaved: Bool { session != nil && (deviceUnsaved || changeCount > 0) }
+    private var layerIds: [Int] { session?.current.map(\.id) ?? [] }
+
+    init() {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 560),
+                         styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true)
+        w.title = "キーマップの編集"
+        w.isReleasedWhenClosed = false
+        super.init(window: w)
+        w.delegate = self
+        buildUI()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    // MARK: 画面の組み立て
+
+    private func buildUI() {
+        tabs.segmentStyle = .automatic
+        tabs.target = self; tabs.action = #selector(tabChanged)
+        keyboard.onSelect = { [weak self] i in self?.select(i) }
+
+        behaviorPopup.target = self; behaviorPopup.action = #selector(behaviorChanged)
+        paramStack.orientation = .vertical
+        paramStack.alignment = .leading
+        paramStack.spacing = 6
+
+        assignButton.target = self; assignButton.action = #selector(assign)
+        assignButton.keyEquivalent = "\r"
+        assignButton.bezelStyle = .rounded
+        preview.textColor = .secondaryLabelColor
+        preview.lineBreakMode = .byTruncatingTail
+        actionRow.orientation = .horizontal
+        actionRow.spacing = 10
+        actionRow.addArrangedSubview(assignButton)
+        actionRow.addArrangedSubview(preview)
+
+        keyTitle.font = .boldSystemFont(ofSize: 13)
+
+        status.font = .systemFont(ofSize: 11)
+        status.textColor = .secondaryLabelColor
+        status.maximumNumberOfLines = 2
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        for (b, sel) in [(reloadButton, #selector(reload)), (undoButton, #selector(undoLastSaved)),
+                         (discardButton, #selector(discardClicked)), (saveButton, #selector(saveClicked))] {
+            b.target = self; b.action = sel; b.bezelStyle = .rounded
+        }
+        undoButton.toolTip = "最後に保存した変更を、記録（edits.jsonl）から前の値に戻す（キーボードの RAM のみ。保存で確定）"
+        reloadButton.toolTip = "キーボードから読み直す"
+        let bottom = NSStackView(views: [status, reloadButton, undoButton, discardButton, saveButton])
+        bottom.orientation = .horizontal
+        bottom.distribution = .fill
+        bottom.spacing = 8
+        status.setContentHuggingPriority(.init(1), for: .horizontal)
+
+        let behaviorRow = NSStackView(views: [label("動作"), behaviorPopup])
+        behaviorRow.spacing = 8
+
+        // 編集欄は高さを固定し、上に詰める（引数の欄の数が変わっても窓の大きさを変えない）
+        let editBox = NSStackView()
+        editBox.orientation = .vertical
+        editBox.alignment = .leading
+        editBox.spacing = 8
+        editBox.setViews([keyTitle, behaviorRow, paramStack, actionRow], in: .top)
+
+        let root = NSStackView(views: [tabs, keyboard, editBox, bottom])
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 12
+        root.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
+        root.translatesAutoresizingMaskIntoConstraints = false
+        bottom.translatesAutoresizingMaskIntoConstraints = false
+        editBox.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView()
+        content.addSubview(root)
+        NSLayoutConstraint.activate([
+            root.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            root.topAnchor.constraint(equalTo: content.topAnchor),
+            root.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            bottom.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32),
+            editBox.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32),
+            editBox.heightAnchor.constraint(equalToConstant: 230),
+        ])
+        window?.contentView = content
+        refresh()
+    }
+
+    /// 窓の大きさをキーボードの絵に合わせる（読み込んだ後に一度）
+    private func fitWindow() {
+        guard let w = window, let content = w.contentView else { return }
+        content.layoutSubtreeIfNeeded()
+        let kb = keyboard.intrinsicContentSize
+        let size = NSSize(width: max(kb.width + 32, 640), height: content.fittingSize.height)
+        if w.contentLayoutRect.size != size {
+            let top = w.frame.maxY
+            w.setContentSize(size)
+            w.setFrameTopLeftPoint(NSPoint(x: w.frame.minX, y: top))
+        }
+    }
+
+    private func label(_ s: String) -> NSTextField {
+        let l = NSTextField(labelWithString: s)
+        l.textColor = .secondaryLabelColor
+        return l
+    }
+
+    private func row(_ views: [NSView]) -> NSStackView {
+        let r = NSStackView(views: views)
+        r.orientation = .horizontal
+        r.spacing = 8
+        return r
+    }
+
+    // MARK: 開く・読み込む
+
+    func show(then: (() -> Void)? = nil) {
+        NSApp.activate(ignoringOtherApps: true)
+        window?.center()
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+        if session == nil {
+            afterLoad = then
+            load()
+        } else {
+            then?()
+        }
+    }
+
+    @objc func reload() {
+        guard !busy else { return }
+        load()
+    }
+
+    private func load() {
+        busy = true
+        setStatus("キーボードから読み込んでいます…")
+        link.run({ c -> (KeymapData, Bool) in (try c.readKeymap(), try c.hasUnsavedChanges()) }) { [weak self] r in
+            guard let self else { return }
+            self.busy = false
+            switch r {
+            case .success(let (km, unsaved)):
+                self.apply(km: km, unsaved: unsaved)
+                let then = self.afterLoad
+                self.afterLoad = nil
+                then?()
+            case .failure(let e):
+                self.afterLoad = nil
+                self.setStatus("読み込めません: \(e.localizedDescription)", error: true)
+                self.refresh()
+            }
+        }
+    }
+
+    /// 読み込んだキーマップで編集を始める（読み直しでは未保存の変更の基準を保つ）
+    func apply(km: KeymapData, unsaved: Bool) {
+        self.km = km
+        details = (km.behaviorDetails ?? []).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if var s = session {
+            s.update(current: km.layers)
+            session = s
+        } else {
+            session = EditSession(layers: km.layers)
+        }
+        deviceUnsaved = unsaved
+        if layerIndex >= km.layers.count { layerIndex = 0 }
+        if let sel = selected, let b = currentBinding(sel) { draft = b } else { selected = nil; draft = nil }
+        if unsaved && changeCount == 0 {
+            setStatus("キーボードに、このアプリ以外（ZMK Studio 等）で行った未保存の変更があります。保存または破棄できます", error: true)
+        } else {
+            setStatus(selected == nil ? "キーをクリックして選んでください" : "読み込みました")
+        }
+        onKeymapChanged?(km, !unsaved && changeCount == 0)
+        refresh()
+        fitWindow()
+    }
+
+    // MARK: 選択と編集欄
+
+    @objc private func tabChanged() {
+        layerIndex = tabs.selectedSegment
+        if let sel = selected { draft = currentBinding(sel) }
+        refresh()
+    }
+
+    private func currentLayer() -> Layer? {
+        guard let s = session, layerIndex < s.current.count else { return nil }
+        return s.current[layerIndex]
+    }
+
+    private func currentBinding(_ pos: Int) -> Binding? {
+        guard let l = currentLayer(), pos < l.bindings.count else { return nil }
+        return l.bindings[pos]
+    }
+
+    func select(_ pos: Int) {
+        selected = pos
+        draft = currentBinding(pos)
+        refresh()
+    }
+
+    /// 画面全体を状態から作り直す
+    private func refresh() {
+        let layers = session?.current ?? []
+        tabs.segmentCount = layers.count
+        for (i, l) in layers.enumerated() {
+            let n = session.map { s in s.changes.filter { $0.layerId == l.id }.count } ?? 0
+            tabs.setLabel(n > 0 ? "\(l.name) •" : l.name, forSegment: i)
+            tabs.setWidth(0, forSegment: i)
+        }
+        if layerIndex < layers.count { tabs.selectedSegment = layerIndex }
+
+        keyboard.km = km
+        keyboard.layers = layers
+        keyboard.layerIndex = layerIndex
+        keyboard.selected = selected
+        if let s = session, let l = currentLayer() {
+            keyboard.changed = Set(s.changes.filter { $0.layerId == l.id }.map(\.position))
+        } else {
+            keyboard.changed = []
+        }
+        keyboard.invalidateIntrinsicContentSize()
+        keyboard.needsDisplay = true
+
+        rebuildEditor()
+
+        let n = changeCount
+        window?.title = hasUnsaved ? "キーマップの編集 — 未保存の変更あり" + (n > 0 ? "（\(n) キー）" : "") : "キーマップの編集"
+        window?.isDocumentEdited = hasUnsaved
+        reloadButton.isEnabled = !busy
+        saveButton.isEnabled = !busy && hasUnsaved
+        discardButton.isEnabled = !busy && hasUnsaved
+        undoButton.isEnabled = !busy && session != nil && !hasUnsaved
+        onStateChanged?()
+    }
+
+    private func setStatus(_ s: String, error: Bool = false) {
+        status.stringValue = s
+        status.textColor = error ? .systemOrange : .secondaryLabelColor
+    }
+
+    private func text(_ b: Binding) -> String {
+        guard let km else { return "" }
+        let l = Labels.label(b, km: km, host: Settings.host)
+        var s = l.main.replacingOccurrences(of: "\n", with: " ")
+        if s.isEmpty { s = km.behaviors[String(b.behaviorId)] ?? "?" }
+        if let h = l.hold { s += "（長押し \(h.dropFirst())）" }
+        return s
+    }
+
+    private func details(for id: Int) -> BehaviorDetails? { details.first { $0.id == id } }
+
+    private func rebuildEditor() {
+        paramStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        behaviorPopup.removeAllItems()
+        guard let s = session, let l = currentLayer(), let pos = selected, let cur = currentBinding(pos), let draft else {
+            keyTitle.stringValue = session == nil ? "" : "キーを選んでください"
+            behaviorPopup.isEnabled = false
+            assignButton.isEnabled = false
+            preview.stringValue = ""
+            return
+        }
+        var title = "\(l.name) ／ 位置 \(pos) ／ いま: \(text(cur))"
+        if let saved = s.saved.first(where: { $0.id == l.id }), pos < saved.bindings.count, saved.bindings[pos] != cur {
+            title += "（保存済み: \(text(saved.bindings[pos]))）"
+        }
+        keyTitle.stringValue = title
+
+        // 動作（ZMK Studio と同じ表示名）
+        behaviorPopup.isEnabled = !busy
+        for d in details {
+            behaviorPopup.addItem(withTitle: d.name)
+            behaviorPopup.lastItem?.tag = d.id
+        }
+        if details(for: draft.behaviorId) == nil {
+            behaviorPopup.addItem(withTitle: km?.behaviors[String(draft.behaviorId)] ?? "動作 \(draft.behaviorId)")
+            behaviorPopup.lastItem?.tag = draft.behaviorId
+        }
+        behaviorPopup.selectItem(withTag: draft.behaviorId)
+
+        if let d = details(for: draft.behaviorId) {
+            let ids = layerIds
+            let e1 = BindingRules.editor(BindingRules.param1Descs(d))
+            if e1 != .none { paramStack.addArrangedSubview(paramRow(e1, which: 1, name: BindingRules.param1Descs(d).first?.name)) }
+            let d2 = BindingRules.param2Descs(d, param1: draft.param1, layerIds: ids)
+            let e2 = BindingRules.editor(d2)
+            if e2 != .none { paramStack.addArrangedSubview(paramRow(e2, which: 2, name: d2.first?.name)) }
+            if d.sets.isEmpty && (draft.param1 != 0 || draft.param2 != 0) {
+                paramStack.addArrangedSubview(label("引数の情報をキーボードが返さない動作です。引数は今の値（\(draft.param1), \(draft.param2)）のままにします"))
+            }
+        } else if details.isEmpty {
+            paramStack.addArrangedSubview(label("動作の一覧を読めていません（「読み直す」を押してください）"))
+        }
+
+        let valid = details(for: draft.behaviorId).map { BindingRules.isValid(draft, $0, layerIds: layerIds) } ?? false
+        var p = "→ \(text(draft))"
+        if km?.behaviors[String(draft.behaviorId)] == "Key Press" { p += "　&kp \(HidKey(param: draft.param1).zmkExpression)" }
+        if !valid { p += "　（この組み合わせはキーボードが受け付けません）" }
+        preview.stringValue = p
+        assignButton.isEnabled = !busy && valid && draft != cur
+    }
+
+    private func setParam(_ which: Int, _ v: UInt32) {
+        guard var d = draft else { return }
+        if which == 1 {
+            d.param1 = v
+            // param1 で param2 の種類が変わる動作（Bluetooth 等）は、合わなくなった param2 を既定値にする
+            if let det = details(for: d.behaviorId) {
+                let d2 = BindingRules.param2Descs(det, param1: v, layerIds: layerIds)
+                if !d2.contains(where: { BindingRules.matches(d.param2, $0, layerIds: layerIds) }) {
+                    d.param2 = BindingRules.defaultValue(d2, layerIds: layerIds)
+                }
+            }
+        } else {
+            d.param2 = v
+        }
+        draft = d
+        rebuildEditor()
+    }
+
+    private func param(_ which: Int) -> UInt32 { which == 1 ? draft?.param1 ?? 0 : draft?.param2 ?? 0 }
+
+    private func paramRow(_ e: ParamEditor, which: Int, name: String?) -> NSView {
+        // 見出し: 選択肢の一覧は先頭の選択肢の名前になってしまうので、種類の名前にする
+        let caption: NSTextField
+        switch e {
+        case .hid: caption = label("キー")
+        case .layer: caption = label("レイヤー")
+        case .choices: caption = label(which == 1 ? "操作" : "値")
+        default: caption = label(name ?? "引数\(which)")
+        }
+        let v = param(which)
+        switch e {
+        case .none:
+            return caption
+        case let .hid(kmax, cmax):
+            return hidEditor(which: which, value: v, keyboardMax: kmax, consumerMax: cmax, caption: caption)
+        case .layer:
+            let p = popup(which: which, kind: 0)
+            for l in session?.current ?? [] { p.addItem(withTitle: l.name); p.lastItem?.tag = l.id }
+            if !p.selectItem(withTag: Int(v)) { p.addItem(withTitle: "レイヤー id \(v)"); p.lastItem?.tag = Int(v); p.selectItem(withTag: Int(v)) }
+            return row([caption, p])
+        case .choices(let cs):
+            let p = popup(which: which, kind: 0)
+            for c in cs { p.addItem(withTitle: c.name); p.lastItem?.tag = Int(c.value) }
+            if !p.selectItem(withTag: Int(v)) { p.addItem(withTitle: "値 \(v)"); p.lastItem?.tag = Int(v); p.selectItem(withTag: Int(v)) }
+            return row([caption, p])
+        case let .range(lo, hi):
+            let field = NSTextField(string: "\(Int32(bitPattern: v))")
+            field.alignment = .right
+            field.widthAnchor.constraint(equalToConstant: 60).isActive = true
+            field.identifier = NSUserInterfaceItemIdentifier("p\(which)")
+            field.target = self; field.action = #selector(rangeEdited(_:))
+            let stepper = NSStepper()
+            stepper.minValue = Double(lo); stepper.maxValue = Double(hi); stepper.increment = 1
+            stepper.integerValue = Int(Int32(bitPattern: v))
+            stepper.identifier = NSUserInterfaceItemIdentifier("p\(which)")
+            stepper.target = self; stepper.action = #selector(stepped(_:))
+            return row([caption, field, stepper, label("（\(lo)〜\(hi)）")])
+        }
+    }
+
+    /// tag に値を入れたポップアップ。kind: 0 = 値そのもの, 1 = キーの分類, 2 = キー
+    private func popup(which: Int, kind: Int) -> NSPopUpButton {
+        let p = NSPopUpButton()
+        p.identifier = NSUserInterfaceItemIdentifier("p\(which)-\(kind)")
+        p.target = self; p.action = #selector(popupChanged(_:))
+        p.isEnabled = !busy
+        return p
+    }
+
+    private func hidEditor(which: Int, value: UInt32, keyboardMax: UInt32, consumerMax: UInt32, caption: NSView) -> NSView {
+        let key = HidKey(param: value)
+        let entry = HidCatalog.entry(for: key)
+        let cat = popup(which: which, kind: 1)
+        for (i, c) in HidCategory.allCases.enumerated()
+        where !HidCatalog.entries(in: c, keyboardMax: keyboardMax, consumerMax: consumerMax).isEmpty {
+            cat.addItem(withTitle: c.rawValue); cat.lastItem?.tag = i
+        }
+        let keys = popup(which: which, kind: 2)
+        if let entry, let ci = HidCategory.allCases.firstIndex(of: entry.category) {
+            cat.selectItem(withTag: ci)
+            for e in HidCatalog.entries(in: entry.category, keyboardMax: keyboardMax, consumerMax: consumerMax) {
+                keys.addItem(withTitle: entryTitle(e))
+                keys.lastItem?.tag = Int(e.key.param)
+            }
+            keys.selectItem(withTag: Int(key.base.param))
+        } else {
+            cat.addItem(withTitle: "その他"); cat.lastItem?.tag = -1
+            cat.selectItem(withTag: -1)
+            keys.addItem(withTitle: key.base.zmkExpression); keys.lastItem?.tag = Int(key.base.param)
+        }
+        var rows: [NSView] = [row([caption, cat, keys])]
+        for (side, range) in [("左", 0..<4), ("右", 4..<8)] {
+            var views: [NSView] = [label("　修飾（\(side)）")]
+            for m in HidMods.all[range] {
+                let b = NSButton(checkboxWithTitle: m.name.replacingOccurrences(of: "\(side) ", with: ""),
+                                 target: self, action: #selector(modToggled(_:)))
+                b.tag = Int(m.bit)
+                b.identifier = NSUserInterfaceItemIdentifier("p\(which)")
+                b.state = key.mods & m.bit != 0 ? .on : .off
+                b.isEnabled = !busy
+                views.append(b)
+            }
+            rows.append(row(views))
+        }
+        let v = NSStackView(views: rows)
+        v.orientation = .vertical
+        v.alignment = .leading
+        v.spacing = 4
+        return v
+    }
+
+    private func entryTitle(_ e: HidEntry) -> String {
+        let l = Labels.key(e.key.param, host: Settings.host)
+        let main = l.main.replacingOccurrences(of: "\n", with: " ")
+        return main.isEmpty || main == e.zmk ? e.zmk : "\(main)　\(e.zmk)"
+    }
+
+    private func which(_ sender: NSView) -> Int { sender.identifier?.rawValue.hasPrefix("p2") == true ? 2 : 1 }
+
+    @objc private func behaviorChanged() {
+        guard let id = behaviorPopup.selectedItem?.tag, let pos = selected else { return }
+        if let cur = currentBinding(pos), cur.behaviorId == id {
+            draft = cur  // 元の動作に戻したら引数も元の値
+        } else if let d = details(for: id) {
+            draft = BindingRules.defaultBinding(d, layerIds: layerIds)
+        }
+        rebuildEditor()
+    }
+
+    @objc private func popupChanged(_ p: NSPopUpButton) {
+        guard let tag = p.selectedItem?.tag else { return }
+        let w = which(p), kind = p.identifier?.rawValue.split(separator: "-").last.map(String.init) ?? "0"
+        let mods = HidKey(param: param(w)).mods
+        switch kind {
+        case "1":  // 分類を変えたら、その分類の最初のキー（修飾は保つ）
+            guard tag >= 0, let e = HidCatalog.entries(in: HidCategory.allCases[tag]).first else { return }
+            var k = e.key; k.mods = mods
+            setParam(w, k.param)
+        case "2":
+            var k = HidKey(param: UInt32(tag)); k.mods = mods
+            setParam(w, k.param)
+        default:
+            setParam(w, UInt32(truncatingIfNeeded: tag))
+        }
+    }
+
+    @objc private func modToggled(_ b: NSButton) {
+        let w = which(b)
+        var k = HidKey(param: param(w))
+        if b.state == .on { k.mods |= UInt8(b.tag) } else { k.mods &= ~UInt8(b.tag) }
+        setParam(w, k.param)
+    }
+
+    @objc private func rangeEdited(_ f: NSTextField) {
+        guard let n = Int32(f.stringValue.trimmingCharacters(in: .whitespaces)) else { return rebuildEditor() }
+        setParam(which(f), UInt32(bitPattern: n))
+    }
+
+    @objc private func stepped(_ s: NSStepper) { setParam(which(s), UInt32(bitPattern: Int32(s.integerValue))) }
+
+    // MARK: 割り当て・保存・破棄・元に戻す
+
+    @objc func assign() {
+        guard let pos = selected, let l = currentLayer(), let b = draft else { return }
+        write(layerId: l.id, position: pos, binding: b, revertOf: nil)
+    }
+
+    private func write(layerId: Int, position: Int, binding: Binding, revertOf: String?) {
+        guard !busy, var km else { return }
+        if !backupWritten {
+            // 最初の割り当ての前に、キーマップ全体を控える（保存済みの割り当てで）
+            km.layers = session?.saved ?? km.layers
+            do {
+                let url = try KeymapBackup.write(km)
+                backupWritten = true
+                if debugLog { FileHandle.standardError.write(Data("backup \(url.path)\n".utf8)) }
+            } catch {
+                setStatus("控えを書けないため中止しました: \(error.localizedDescription)", error: true)
+                return
+            }
+        }
+        busy = true
+        refresh()
+        setStatus("割り当てています…")
+        link.run({ c -> ([Layer], Bool) in
+            try c.setLayerBinding(layerId: layerId, position: position, binding: binding)
+            return (try c.readLayers(), try c.hasUnsavedChanges())
+        }) { [weak self] r in
+            guard let self else { return }
+            self.busy = false
+            switch r {
+            case .success(let (layers, unsaved)):
+                self.session?.update(current: layers)
+                self.deviceUnsaved = unsaved
+                let key = EditJournal.key(layerId: layerId, position: position)
+                self.reverts[key] = revertOf
+                self.km?.layers = layers
+                if let pos = self.selected { self.draft = self.currentBinding(pos) }
+                if self.session?.binding(layerId: layerId, position: position) == binding {
+                    self.setStatus(revertOf == nil
+                        ? "割り当てました（キーボードの RAM のみ。「保存」までフラッシュには書かれず、キーボードを再起動すると元に戻ります）"
+                        : "記録から前の値に戻しました（キーボードの RAM のみ。「保存」で確定します）")
+                } else {
+                    self.setStatus("キーボードから読み直した値が、送った値と違います。表示はキーボードの値です", error: true)
+                }
+                if let km = self.km { self.onKeymapChanged?(km, false) }
+            case .failure(let e):
+                self.setStatus("割り当てられません: \(e.localizedDescription)", error: true)
+            }
+            self.refresh()
+        }
+    }
+
+    @objc private func saveClicked() { save(then: nil) }
+    @objc private func discardClicked() {
+        let a = NSAlert()
+        a.messageText = "未保存の変更を破棄しますか？"
+        a.informativeText = "キーボードの割り当てを、最後に保存した状態（フラッシュの内容）に戻します。"
+        a.addButton(withTitle: "破棄")
+        a.addButton(withTitle: "キャンセル")
+        guard let w = window else { return }
+        a.beginSheetModal(for: w) { [weak self] r in if r == .alertFirstButtonReturn { self?.discard(then: nil) } }
+    }
+
+    func save(then: ((Bool) -> Void)?) {
+        guard !busy, let s = session else { then?(false); return }
+        let changes = s.changes
+        // 保存の直前に、前後の割り当てを記録する（失敗したら保存しない）
+        let reverts = self.reverts.filter { k, _ in changes.contains { EditJournal.key(layerId: $0.layerId, position: $0.position) == k } }
+        do {
+            try EditJournal.append(EditJournal.records(changes, date: Date(), reverts: reverts))
+        } catch {
+            setStatus("記録（edits.jsonl）を書けないため保存しませんでした: \(error.localizedDescription)", error: true)
+            then?(false)
+            return
+        }
+        busy = true
+        refresh()
+        setStatus("保存しています…")
+        link.run({ c -> Bool in
+            try c.saveChanges()
+            return try c.hasUnsavedChanges()
+        }) { [weak self] r in
+            guard let self else { return }
+            self.busy = false
+            switch r {
+            case .success(let unsaved):
+                self.session?.markSaved()
+                self.deviceUnsaved = unsaved
+                self.reverts = [:]
+                if var km = self.km, let cur = self.session?.current {
+                    km.layers = cur
+                    km.savedAt = Date()
+                    self.km = km
+                    self.onKeymapChanged?(km, true)
+                }
+                self.setStatus("保存しました（\(changes.count) キー）。前後の値は edits.jsonl に記録しました")
+                self.refresh()
+                then?(true)
+            case .failure(let e):
+                self.setStatus("保存できません: \(e.localizedDescription)", error: true)
+                self.refresh()
+                then?(false)
+            }
+        }
+    }
+
+    func discard(then: ((Bool) -> Void)?) {
+        guard !busy else { then?(false); return }
+        busy = true
+        refresh()
+        setStatus("破棄しています…")
+        link.run({ c -> ([Layer], Bool) in
+            try c.discardChanges()
+            return (try c.readLayers(), try c.hasUnsavedChanges())
+        }) { [weak self] r in
+            guard let self else { return }
+            self.busy = false
+            switch r {
+            case .success(let (layers, unsaved)):
+                self.session?.reset(layers)
+                self.deviceUnsaved = unsaved
+                self.reverts = [:]
+                self.km?.layers = layers
+                if let pos = self.selected { self.draft = self.currentBinding(pos) }
+                if let km = self.km { self.onKeymapChanged?(km, !unsaved) }
+                self.setStatus(unsaved ? "破棄しましたが、キーボードはまだ未保存の変更ありと答えています" : "破棄しました（最後に保存した状態に戻しました）",
+                               error: unsaved)
+                self.refresh()
+                then?(!unsaved)
+            case .failure(let e):
+                self.setStatus("破棄できません: \(e.localizedDescription)（キーボードを再起動しても元に戻ります）", error: true)
+                self.refresh()
+                then?(false)
+            }
+        }
+    }
+
+    /// 最後に保存した変更（まだ戻していないもの）を、記録の「前」の値に戻す（RAM だけ。保存で確定）
+    @objc func undoLastSaved() {
+        guard !busy, let s = session else { return }
+        guard !hasUnsaved else {
+            setStatus("未保存の変更を保存または破棄してから「元に戻す」を使ってください", error: true)
+            return
+        }
+        guard let r = EditJournal.undoCandidate(EditJournal.load()) else {
+            setStatus("元に戻せる記録がありません（edits.jsonl）", error: true)
+            return
+        }
+        guard s.binding(layerId: r.layerId, position: r.position) == r.after else {
+            setStatus("\(r.layerName) の位置 \(r.position) は、記録（\(r.time)）の後に変わっているため戻しません", error: true)
+            return
+        }
+        if let i = s.current.firstIndex(where: { $0.id == r.layerId }) { layerIndex = i }
+        selected = r.position
+        draft = r.before
+        refresh()
+        write(layerId: r.layerId, position: r.position, binding: r.before, revertOf: r.id)
+    }
+
+    // MARK: 閉じる・終了する
+
+    /// 未保存の変更があれば、保存／破棄／キャンセルを尋ねる。done(true) なら続けてよい
+    func confirmUnsaved(action: String, done: @escaping (Bool) -> Void) {
+        guard hasUnsaved else { return done(true) }
+        guard !busy else { setStatus("通信中です。終わってからもう一度操作してください", error: true); return done(false) }
+        let a = NSAlert()
+        a.messageText = "キーマップに未保存の変更があります"
+        a.informativeText = "\(action)前に、キーボードのフラッシュへ保存しますか？ 破棄すると最後に保存した状態に戻ります。"
+            + (changeCount > 0 ? "（\(changeCount) キー）" : "")
+        a.addButton(withTitle: "保存")
+        a.addButton(withTitle: "破棄")
+        a.addButton(withTitle: "キャンセル")
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+        switch a.runModal() {
+        case .alertFirstButtonReturn: save(then: done)
+        case .alertSecondButtonReturn: discard(then: done)
+        default: done(false)
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard hasUnsaved || busy else { return true }
+        if busy { setStatus("通信中です", error: true); return false }
+        confirmUnsaved(action: "窓を閉じる") { [weak self] ok in if ok { self?.window?.close() } }
+        return false
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        link.close()
+        session = nil
+        km = nil
+        selected = nil
+        draft = nil
+        deviceUnsaved = false
+        reverts = [:]
+        backupWritten = false
+        onStateChanged?()
+    }
+
+    // MARK: 画面の確認用（LAYERVIEWER_SNAPSHOT。シリアルにはつながない）
+
+    func snapshot(km: KeymapData, layer: Int, select pos: Int, draft: Binding?, to url: URL) {
+        apply(km: km, unsaved: false)
+        layerIndex = layer
+        self.select(pos)
+        if let draft { self.draft = draft; rebuildEditor() }
+        writePNG(to: url)
+    }
+
+    /// キーボードから読み込んで（読み出しだけ。窓は出さない）から書き出す。読み込みの結果を返す
+    func snapshotLive(to url: URL, done: @escaping (String) -> Void) {
+        afterLoad = { [weak self] in
+            guard let self else { return }
+            self.select(1)
+            self.writePNG(to: url)
+            done("読み込み成功: レイヤー \(self.session?.current.count ?? 0)、動作 \(self.details.count)、未保存 \(self.deviceUnsaved)")
+        }
+        load()
+        // 失敗したときは afterLoad が呼ばれないので、状態の文言を返す
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in done("時間切れ: \(self?.status.stringValue ?? "")") }
+    }
+
+    private func writePNG(to url: URL) {
+        guard let v = window?.contentView else { return }
+        window?.layoutIfNeeded()
+        v.layoutSubtreeIfNeeded()
+        guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+        // 窓の背景は contentView の外で描かれるので、先に塗っておく（透明のままだと文字が見えない）
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSColor.windowBackgroundColor.setFill()
+        v.bounds.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        v.cacheDisplay(in: v.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: url)
+    }
+}
