@@ -3,6 +3,7 @@
 - 作成日: 2026-12-09
 - 対象: Layer Viewer に機能を追加する AI エージェント
 - 現在の版: v1.2.0（タグ `layer-viewer-v1.2.0`）。ファームウェアのレポートは v3
+- terahid（Rust で作る別アプリ）への引継は [TERAHID-HANDOVER.md](TERAHID-HANDOVER.md)
 - 正本: 仕様・要望・ステップ・計測・判断の正本は [PLAN.md](PLAN.md)、要望の原文は [WISHLIST.md](WISHLIST.md)。本書は 2026-10-02〜12-09 の経緯の要約と、作業を始める前に知っておくべきことをまとめたもの。食い違えば PLAN.md を優先する
 
 ---
